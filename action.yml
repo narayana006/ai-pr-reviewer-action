@@ -38,6 +38,11 @@ inputs:
   model-name:
     description: Model name sent to model-endpoint, if the endpoint needs one.
     default: ""
+  model-max-requests:
+    description: >-
+      Large diffs are split by file into several model requests of about 60,000 characters each.
+      This caps how many requests one run may make (1 to 20).
+    default: "4"
 
 outputs:
   findings-count:

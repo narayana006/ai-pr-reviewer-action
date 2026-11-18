@@ -1,7 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseDiff } from "../src/diff";
-import { createHttpReviewer, parseModelFindings, renderDiffForModel, validateEndpoint } from "../src/model";
+import {
+  createHttpReviewer,
+  parseModelFindings,
+  renderDiffForModel,
+  splitDiffForModel,
+  validateEndpoint,
+} from "../src/model";
 import { parseRules } from "../src/rules";
 import { fakeFetch, fixture } from "./helpers";
 
@@ -158,4 +164,90 @@ test("tells the model how to report multi-line findings", async () => {
   await createHttpReviewer({ endpoint: "https://models.example.com/review", fetch }).review({ rules, files });
   const system = (JSON.parse(calls[0]!.body!) as { messages: { content: string }[] }).messages[0]!.content;
   assert.match(system, /"start_line"/);
+});
+
+// In the sample diff invoice.ts renders to about 1,040 characters and the two
+// other files to about 450 together, so a 1,100 character budget needs two requests.
+const docsFinding = {
+  rule: "Use the HTTPS API host",
+  path: "docs/setup.md",
+  line: 3,
+  message: "The docs point at the plain HTTP host.",
+  confidence: 0.9,
+};
+
+test("splits the diff by file into several chunks within the budget", () => {
+  const { batches, omittedFiles } = splitDiffForModel(files, 1100, 4);
+  assert.equal(batches.length, 2);
+  assert.deepEqual(omittedFiles, []);
+  for (const batch of batches) assert.ok(batch.length <= 1100);
+  assert.match(batches[0]!, /### src\/billing\/invoice\.ts/);
+  assert.doesNotMatch(batches[0]!, /### docs\/setup\.md/);
+  assert.match(batches[1]!, /### src\/billing\/invoice\.test\.ts/);
+  assert.match(batches[1]!, /### docs\/setup\.md/);
+
+  // With room for only one request the files that do not fit are reported.
+  const capped = splitDiffForModel(files, 1100, 1);
+  assert.equal(capped.batches.length, 1);
+  assert.deepEqual(capped.omittedFiles, ["src/billing/invoice.test.ts", "docs/setup.md"]);
+
+  // A file larger than one chunk is skipped, and the rest still share a chunk.
+  const small = splitDiffForModel(files, 900, 4);
+  assert.deepEqual(small.omittedFiles, ["src/billing/invoice.ts"]);
+  assert.equal(small.batches.length, 1);
+});
+
+test("sends one request per chunk and merges the findings", async () => {
+  const { fetch, calls } = fakeFetch([
+    { body: envelope(JSON.stringify({ findings: [floatFinding] })) },
+    { body: envelope(JSON.stringify({ findings: [docsFinding] })) },
+  ]);
+  const reviewer = createHttpReviewer({
+    endpoint: "https://models.example.com/review",
+    fetch,
+    maxDiffChars: 1100,
+  });
+  const findings = await reviewer.review({ rules, files });
+
+  assert.equal(calls.length, 2);
+  const prompts = calls.map((c) => (JSON.parse(c.body!) as { messages: { content: string }[] }).messages[1]!.content);
+  for (const prompt of prompts) assert.match(prompt, /Money is never a float/);
+  assert.match(prompts[0]!, /### src\/billing\/invoice\.ts/);
+  assert.doesNotMatch(prompts[1]!, /### src\/billing\/invoice\.ts\n/);
+  assert.match(prompts[1]!, /### docs\/setup\.md/);
+  assert.deepEqual(findings.map((f) => `${f.path}:${f.line}`), ["src/billing/invoice.ts:17", "docs/setup.md:3"]);
+});
+
+test("respects the request cap", async () => {
+  const { fetch, calls } = fakeFetch([{ body: '{"findings": []}' }]);
+  const reviewer = createHttpReviewer({
+    endpoint: "https://models.example.com/review",
+    fetch,
+    maxDiffChars: 1100,
+    maxRequests: 1,
+  });
+  assert.deepEqual(await reviewer.review({ rules, files }), []);
+  assert.equal(calls.length, 1);
+});
+
+test("keeps findings from chunks that succeeded and fails only when all fail", async () => {
+  const endpoint = "https://models.example.com/review";
+  const partial = fakeFetch([
+    { status: 503, body: "busy" },
+    { body: JSON.stringify({ findings: [docsFinding] }) },
+  ]);
+  const findings = await createHttpReviewer({ endpoint, fetch: partial.fetch, maxDiffChars: 1100 }).review({
+    rules,
+    files,
+  });
+  assert.deepEqual(findings.map((f) => f.path), ["docs/setup.md"]);
+
+  const down = fakeFetch([
+    { status: 503, body: "busy" },
+    { status: 503, body: "busy" },
+  ]);
+  await assert.rejects(
+    createHttpReviewer({ endpoint, fetch: down.fetch, maxDiffChars: 1100 }).review({ rules, files }),
+    /all 2 model requests failed \(request 1 of 2: model endpoint returned HTTP 503\)/,
+  );
 });

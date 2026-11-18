@@ -41,12 +41,16 @@ test("reads inputs with defaults and validates numbers", () => {
   assert.equal(defaults.maxComments, 20);
   assert.equal(defaults.dryRun, false);
   assert.equal(defaults.modelEndpoint, "");
+  assert.equal(defaults.modelMaxRequests, 4);
 
   const custom = settingsFromInputs({
     "INPUT_CONFIDENCE-THRESHOLD": "0.5",
     "INPUT_MAX-COMMENTS": "3",
     "INPUT_DRY-RUN": "TRUE",
+    "INPUT_MODEL-MAX-REQUESTS": "8",
   });
+  assert.equal(custom.modelMaxRequests, 8);
+  assert.throws(() => settingsFromInputs({ "INPUT_MODEL-MAX-REQUESTS": "0" }), /between 1 and 20/);
   assert.equal(custom.threshold, 0.5);
   assert.equal(custom.maxComments, 3);
   assert.equal(custom.dryRun, true);

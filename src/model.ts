@@ -44,6 +44,8 @@ export interface HttpReviewerOptions {
   timeoutMs?: number;
   /** Upper bound on the diff text sent in one request. */
   maxDiffChars?: number;
+  /** Upper bound on the number of requests made for one review. */
+  maxRequests?: number;
 }
 
 const SYSTEM_PROMPT = [
@@ -74,30 +76,64 @@ export function validateEndpoint(endpoint: string): URL {
   return url;
 }
 
+function renderFileForModel(file: FileDiff): string | null {
+  if (file.binary || file.status === "deleted" || file.hunks.length === 0) return null;
+  let block = `### ${file.path}\n`;
+  for (const hunk of file.hunks) {
+    block += `@@ new lines ${hunk.newStart}-${hunk.newStart + Math.max(hunk.newLines - 1, 0)} @@\n`;
+    for (const line of hunk.lines) {
+      if (line.kind === "del") block += `      - ${line.content}\n`;
+      else {
+        const marker = line.kind === "add" ? "+" : " ";
+        block += `${String(line.newLine).padStart(5)} ${marker} ${line.content}\n`;
+      }
+    }
+  }
+  return `${block}\n`;
+}
+
 /** Renders hunks with new-side line numbers, stopping at the size budget. */
 export function renderDiffForModel(
   files: FileDiff[],
   maxChars: number,
 ): { text: string; omittedFiles: string[] } {
-  let text = "";
+  const { batches, omittedFiles } = splitDiffForModel(files, maxChars, 1);
+  return { text: batches[0] ?? "", omittedFiles };
+}
+
+/**
+ * Packs whole files into at most `maxBatches` chunks of at most `maxChars`
+ * characters each, keeping the diff order. A file is never split, so every
+ * finding can be checked against the hunks it came from. Files larger than
+ * one chunk, and files that do not fit once every chunk is used, are listed
+ * in `omittedFiles`.
+ */
+export function splitDiffForModel(
+  files: FileDiff[],
+  maxChars: number,
+  maxBatches: number,
+): { batches: string[]; omittedFiles: string[] } {
+  const batches: string[] = [];
   const omittedFiles: string[] = [];
+  let current = "";
   for (const file of files) {
-    if (file.binary || file.status === "deleted" || file.hunks.length === 0) continue;
-    let block = `### ${file.path}\n`;
-    for (const hunk of file.hunks) {
-      block += `@@ new lines ${hunk.newStart}-${hunk.newStart + Math.max(hunk.newLines - 1, 0)} @@\n`;
-      for (const line of hunk.lines) {
-        if (line.kind === "del") block += `      - ${line.content}\n`;
-        else {
-          const marker = line.kind === "add" ? "+" : " ";
-          block += `${String(line.newLine).padStart(5)} ${marker} ${line.content}\n`;
-        }
-      }
+    const block = renderFileForModel(file);
+    if (block === null) continue;
+    if (block.length > maxChars) {
+      omittedFiles.push(file.path);
+      continue;
     }
-    if (text.length + block.length > maxChars) omittedFiles.push(file.path);
-    else text += `${block}\n`;
+    if (current.length + block.length <= maxChars) {
+      current += block;
+    } else if (batches.length + 1 < maxBatches) {
+      batches.push(current);
+      current = block;
+    } else {
+      omittedFiles.push(file.path);
+    }
   }
-  return { text, omittedFiles };
+  if (current !== "") batches.push(current);
+  return { batches, omittedFiles };
 }
 
 function renderRules(rules: Rule[]): string {
@@ -187,49 +223,74 @@ export function createHttpReviewer(options: HttpReviewerOptions): ModelReviewer 
   const timeoutMs = options.timeoutMs ?? 60_000;
   const maxDiffChars = options.maxDiffChars ?? 60_000;
 
+  const maxRequests = Math.max(1, Math.floor(options.maxRequests ?? 4));
+
+  async function reviewBatch(rules: Rule[], text: string, files: FileDiff[]): Promise<Finding[]> {
+    const body: Record<string, unknown> = {
+      temperature: 0,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: `Rules:\n\n${renderRules(rules)}\n\nDiff:\n\n${text}` },
+      ],
+    };
+    if (options.model) body.model = options.model;
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (options.apiKey) headers.authorization = `Bearer ${options.apiKey}`;
+
+    const response = await doFetch(url.toString(), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    const responseText = await response.text();
+    if (!response.ok) {
+      throw new Error(`model endpoint returned HTTP ${response.status}`);
+    }
+
+    let payload: unknown;
+    try {
+      payload = JSON.parse(responseText);
+    } catch {
+      throw new Error("model endpoint did not return JSON");
+    }
+    const content = (payload as { choices?: { message?: { content?: unknown } }[] }).choices?.[0]
+      ?.message?.content;
+    // Accept either a chat-completions envelope or the findings object itself.
+    const reply = typeof content === "string" ? content : responseText;
+    return parseModelFindings(reply, { rules, files });
+  }
+
   return {
     async review(request) {
       const rules = request.rules.filter((r) => r.description || r.message);
-      const { text, omittedFiles } = renderDiffForModel(request.files, maxDiffChars);
-      if (rules.length === 0 || text === "") return [];
+      const { batches, omittedFiles } = splitDiffForModel(request.files, maxDiffChars, maxRequests);
+      if (rules.length === 0 || batches.length === 0) return [];
 
-      const body: Record<string, unknown> = {
-        temperature: 0,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: `Rules:\n\n${renderRules(rules)}\n\nDiff:\n\n${text}` },
-        ],
-      };
-      if (options.model) body.model = options.model;
-      const headers: Record<string, string> = { "content-type": "application/json" };
-      if (options.apiKey) headers.authorization = `Bearer ${options.apiKey}`;
-
-      const response = await doFetch(url.toString(), {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs),
-      });
-      const responseText = await response.text();
-      if (!response.ok) {
-        throw new Error(`model endpoint returned HTTP ${response.status}`);
+      // Requests are sent one after another to stay friendly to rate limits.
+      // A failed request loses only its own files; the review fails only when
+      // every request failed.
+      const findings: Finding[] = [];
+      const errors: string[] = [];
+      for (const [i, text] of batches.entries()) {
+        try {
+          findings.push(...(await reviewBatch(rules, text, request.files)));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (batches.length === 1) throw err;
+          errors.push(`request ${i + 1} of ${batches.length}: ${message}`);
+        }
       }
-
-      let payload: unknown;
-      try {
-        payload = JSON.parse(responseText);
-      } catch {
-        throw new Error("model endpoint did not return JSON");
+      if (errors.length === batches.length) {
+        throw new Error(`all ${batches.length} model requests failed (${errors[0]})`);
       }
-      const content = (payload as { choices?: { message?: { content?: unknown } }[] }).choices?.[0]
-        ?.message?.content;
-      // Accept either a chat-completions envelope or the findings object itself.
-      const reply = typeof content === "string" ? content : responseText;
-      const findings = parseModelFindings(reply, { rules, files: request.files });
+      if (errors.length > 0) {
+        console.log(`Model review lost part of the diff: ${errors.join("; ")}`);
+      }
       if (omittedFiles.length > 0) {
         console.log(
-          `Model review skipped ${omittedFiles.length} file(s) that did not fit in the request: ` +
-            omittedFiles.join(", "),
+          `Model review skipped ${omittedFiles.length} file(s) that did not fit in ` +
+            `${maxRequests} request(s): ${omittedFiles.join(", ")}`,
         );
       }
       return findings;

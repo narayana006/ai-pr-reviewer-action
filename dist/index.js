@@ -462,31 +462,48 @@ function validateEndpoint(endpoint) {
   }
   return url;
 }
-function renderDiffForModel(files, maxChars) {
-  let text = "";
-  const omittedFiles = [];
-  for (const file of files) {
-    if (file.binary || file.status === "deleted" || file.hunks.length === 0) continue;
-    let block = `### ${file.path}
+function renderFileForModel(file) {
+  if (file.binary || file.status === "deleted" || file.hunks.length === 0) return null;
+  let block = `### ${file.path}
 `;
-    for (const hunk of file.hunks) {
-      block += `@@ new lines ${hunk.newStart}-${hunk.newStart + Math.max(hunk.newLines - 1, 0)} @@
+  for (const hunk of file.hunks) {
+    block += `@@ new lines ${hunk.newStart}-${hunk.newStart + Math.max(hunk.newLines - 1, 0)} @@
 `;
-      for (const line of hunk.lines) {
-        if (line.kind === "del") block += `      - ${line.content}
+    for (const line of hunk.lines) {
+      if (line.kind === "del") block += `      - ${line.content}
 `;
-        else {
-          const marker = line.kind === "add" ? "+" : " ";
-          block += `${String(line.newLine).padStart(5)} ${marker} ${line.content}
+      else {
+        const marker = line.kind === "add" ? "+" : " ";
+        block += `${String(line.newLine).padStart(5)} ${marker} ${line.content}
 `;
-        }
       }
     }
-    if (text.length + block.length > maxChars) omittedFiles.push(file.path);
-    else text += `${block}
-`;
   }
-  return { text, omittedFiles };
+  return `${block}
+`;
+}
+function splitDiffForModel(files, maxChars, maxBatches) {
+  const batches = [];
+  const omittedFiles = [];
+  let current = "";
+  for (const file of files) {
+    const block = renderFileForModel(file);
+    if (block === null) continue;
+    if (block.length > maxChars) {
+      omittedFiles.push(file.path);
+      continue;
+    }
+    if (current.length + block.length <= maxChars) {
+      current += block;
+    } else if (batches.length + 1 < maxBatches) {
+      batches.push(current);
+      current = block;
+    } else {
+      omittedFiles.push(file.path);
+    }
+  }
+  if (current !== "") batches.push(current);
+  return { batches, omittedFiles };
 }
 function renderRules(rules) {
   return rules.map((rule, i) => {
@@ -556,49 +573,69 @@ function createHttpReviewer(options) {
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init));
   const timeoutMs = options.timeoutMs ?? 6e4;
   const maxDiffChars = options.maxDiffChars ?? 6e4;
-  return {
-    async review(request) {
-      const rules = request.rules.filter((r) => r.description || r.message);
-      const { text, omittedFiles } = renderDiffForModel(request.files, maxDiffChars);
-      if (rules.length === 0 || text === "") return [];
-      const body = {
-        temperature: 0,
-        messages: [
-          { role: "system", content: SYSTEM_PROMPT },
-          { role: "user", content: `Rules:
+  const maxRequests = Math.max(1, Math.floor(options.maxRequests ?? 4));
+  async function reviewBatch(rules, text, files) {
+    const body = {
+      temperature: 0,
+      messages: [
+        { role: "system", content: SYSTEM_PROMPT },
+        { role: "user", content: `Rules:
 
 ${renderRules(rules)}
 
 Diff:
 
 ${text}` }
-        ]
-      };
-      if (options.model) body.model = options.model;
-      const headers = { "content-type": "application/json" };
-      if (options.apiKey) headers.authorization = `Bearer ${options.apiKey}`;
-      const response = await doFetch(url.toString(), {
-        method: "POST",
-        headers,
-        body: JSON.stringify(body),
-        signal: AbortSignal.timeout(timeoutMs)
-      });
-      const responseText = await response.text();
-      if (!response.ok) {
-        throw new Error(`model endpoint returned HTTP ${response.status}`);
+      ]
+    };
+    if (options.model) body.model = options.model;
+    const headers = { "content-type": "application/json" };
+    if (options.apiKey) headers.authorization = `Bearer ${options.apiKey}`;
+    const response = await doFetch(url.toString(), {
+      method: "POST",
+      headers,
+      body: JSON.stringify(body),
+      signal: AbortSignal.timeout(timeoutMs)
+    });
+    const responseText = await response.text();
+    if (!response.ok) {
+      throw new Error(`model endpoint returned HTTP ${response.status}`);
+    }
+    let payload;
+    try {
+      payload = JSON.parse(responseText);
+    } catch {
+      throw new Error("model endpoint did not return JSON");
+    }
+    const content = payload.choices?.[0]?.message?.content;
+    const reply = typeof content === "string" ? content : responseText;
+    return parseModelFindings(reply, { rules, files });
+  }
+  return {
+    async review(request) {
+      const rules = request.rules.filter((r) => r.description || r.message);
+      const { batches, omittedFiles } = splitDiffForModel(request.files, maxDiffChars, maxRequests);
+      if (rules.length === 0 || batches.length === 0) return [];
+      const findings = [];
+      const errors = [];
+      for (const [i, text] of batches.entries()) {
+        try {
+          findings.push(...await reviewBatch(rules, text, request.files));
+        } catch (err) {
+          const message = err instanceof Error ? err.message : String(err);
+          if (batches.length === 1) throw err;
+          errors.push(`request ${i + 1} of ${batches.length}: ${message}`);
+        }
       }
-      let payload;
-      try {
-        payload = JSON.parse(responseText);
-      } catch {
-        throw new Error("model endpoint did not return JSON");
+      if (errors.length === batches.length) {
+        throw new Error(`all ${batches.length} model requests failed (${errors[0]})`);
       }
-      const content = payload.choices?.[0]?.message?.content;
-      const reply = typeof content === "string" ? content : responseText;
-      const findings = parseModelFindings(reply, { rules, files: request.files });
+      if (errors.length > 0) {
+        console.log(`Model review lost part of the diff: ${errors.join("; ")}`);
+      }
       if (omittedFiles.length > 0) {
         console.log(
-          `Model review skipped ${omittedFiles.length} file(s) that did not fit in the request: ` + omittedFiles.join(", ")
+          `Model review skipped ${omittedFiles.length} file(s) that did not fit in ${maxRequests} request(s): ${omittedFiles.join(", ")}`
         );
       }
       return findings;
@@ -752,7 +789,10 @@ function settingsFromInputs(env) {
     githubToken: input("github-token"),
     modelEndpoint: input("model-endpoint"),
     modelApiKey: input("model-api-key"),
-    modelName: input("model-name")
+    modelName: input("model-name"),
+    modelMaxRequests: Math.floor(
+      parseNumber("model-max-requests", input("model-max-requests", "4"), 1, 20)
+    )
   };
 }
 var USAGE = `Usage: node dist/index.js --diff <file|-> [options]
@@ -768,6 +808,7 @@ Options:
   --fail-on-findings        exit with status 1 when there are findings
   --model-endpoint <url>    also ask a model at this HTTP endpoint
   --model-name <name>       model name sent in the request
+  --model-max-requests <n>  split a large diff over at most n requests (default: 4)
   --help                    show this help
 
 The model API key, if the endpoint needs one, is read from the
@@ -784,7 +825,8 @@ function settingsFromArgs(argv, env) {
     githubToken: "",
     modelEndpoint: "",
     modelApiKey: env.AI_REVIEW_MODEL_API_KEY ?? "",
-    modelName: ""
+    modelName: "",
+    modelMaxRequests: 4
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i];
@@ -800,7 +842,9 @@ function settingsFromArgs(argv, env) {
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
     else if (arg === "--model-endpoint") settings.modelEndpoint = value();
     else if (arg === "--model-name") settings.modelName = value();
-    else throw new Error(`unknown option ${arg}`);
+    else if (arg === "--model-max-requests") {
+      settings.modelMaxRequests = Math.floor(parseNumber(arg, value(), 1, 20));
+    } else throw new Error(`unknown option ${arg}`);
   }
   if (settings.diffFile === "") throw new Error("--diff is required");
   return settings;
@@ -823,7 +867,8 @@ function buildReviewer(settings) {
   return createHttpReviewer({
     endpoint: settings.modelEndpoint,
     apiKey: settings.modelApiKey || void 0,
-    model: settings.modelName || void 0
+    model: settings.modelName || void 0,
+    maxRequests: settings.modelMaxRequests
   });
 }
 async function run(deps) {

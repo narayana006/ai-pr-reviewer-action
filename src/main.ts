@@ -30,6 +30,7 @@ export interface Settings {
   modelEndpoint: string;
   modelApiKey: string;
   modelName: string;
+  modelMaxRequests: number;
 }
 
 type Env = Record<string, string | undefined>;
@@ -60,6 +61,9 @@ export function settingsFromInputs(env: Env): Settings {
     modelEndpoint: input("model-endpoint"),
     modelApiKey: input("model-api-key"),
     modelName: input("model-name"),
+    modelMaxRequests: Math.floor(
+      parseNumber("model-max-requests", input("model-max-requests", "4"), 1, 20),
+    ),
   };
 }
 
@@ -76,6 +80,7 @@ Options:
   --fail-on-findings        exit with status 1 when there are findings
   --model-endpoint <url>    also ask a model at this HTTP endpoint
   --model-name <name>       model name sent in the request
+  --model-max-requests <n>  split a large diff over at most n requests (default: 4)
   --help                    show this help
 
 The model API key, if the endpoint needs one, is read from the
@@ -94,6 +99,7 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     modelEndpoint: "",
     modelApiKey: env.AI_REVIEW_MODEL_API_KEY ?? "",
     modelName: "",
+    modelMaxRequests: 4,
   };
   for (let i = 0; i < argv.length; i++) {
     const arg = argv[i]!;
@@ -109,6 +115,9 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
     else if (arg === "--model-endpoint") settings.modelEndpoint = value();
     else if (arg === "--model-name") settings.modelName = value();
+    else if (arg === "--model-max-requests") {
+      settings.modelMaxRequests = Math.floor(parseNumber(arg, value(), 1, 20));
+    }
     else throw new Error(`unknown option ${arg}`);
   }
   if (settings.diffFile === "") throw new Error("--diff is required");
@@ -135,6 +144,7 @@ function buildReviewer(settings: Settings): ModelReviewer | undefined {
     endpoint: settings.modelEndpoint,
     apiKey: settings.modelApiKey || undefined,
     model: settings.modelName || undefined,
+    maxRequests: settings.modelMaxRequests,
   });
 }
 
