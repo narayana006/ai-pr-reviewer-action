@@ -21,6 +21,7 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var main_exports = {};
 __export(main_exports, {
   USAGE: () => USAGE,
+  repoRelativePath: () => repoRelativePath,
   run: () => run,
   settingsFromArgs: () => settingsFromArgs,
   settingsFromInputs: () => settingsFromInputs
@@ -235,10 +236,25 @@ function createRestClient(options) {
     }
     return text;
   }
-  const base = (pr) => `/repos/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}/pulls/${pr.number}`;
+  const repoPath = (r) => `/repos/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.repo)}`;
+  const base = (pr) => `${repoPath(pr)}/pulls/${pr.number}`;
   return {
     getPullRequestDiff(pr) {
       return call("fetching the pull request diff", "GET", base(pr), "application/vnd.github.diff");
+    },
+    async getFileContent(repo, path, ref) {
+      const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+      try {
+        return await call(
+          `reading ${path} at ${ref}`,
+          "GET",
+          `${repoPath(repo)}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+          "application/vnd.github.raw+json"
+        );
+      } catch (err) {
+        if (err instanceof GitHubApiError && err.status === 404) return null;
+        throw err;
+      }
     },
     async listReviewComments(pr) {
       const comments = [];
@@ -780,6 +796,7 @@ function settingsFromInputs(env) {
   const input = (name, fallback = "") => (env[`INPUT_${name.toUpperCase()}`] ?? "").trim() || fallback;
   return {
     rulesPath: input("rules", ".ai-review.md"),
+    rulesFromBase: isTrue(input("rules-from-base", "false")),
     threshold: parseNumber("confidence-threshold", input("confidence-threshold", "0.8"), 0, 1),
     maxComments: Math.floor(parseNumber("max-comments", input("max-comments", "20"), 1, 100)),
     diffFile: input("diff-file"),
@@ -816,6 +833,7 @@ AI_REVIEW_MODEL_API_KEY environment variable.`;
 function settingsFromArgs(argv, env) {
   const settings = {
     rulesPath: ".ai-review.md",
+    rulesFromBase: false,
     threshold: 0.8,
     maxComments: 20,
     diffFile: "",
@@ -856,11 +874,21 @@ function loadRules(path) {
   } catch {
     throw new Error(`rules file not found: ${path}`);
   }
+  return parseRuleText(text, path);
+}
+function parseRuleText(text, path) {
   const rules = parseRules(text);
   if (rules.length === 0) {
     throw new Error(`${path} has no rules (each rule starts with a "## " heading)`);
   }
   return rules;
+}
+function repoRelativePath(path) {
+  const parts = path.replace(/\\/g, "/").split("/").filter((p) => p !== "" && p !== ".");
+  if (path.startsWith("/") || parts.length === 0 || parts.includes("..")) {
+    throw new Error(`rules must be a path inside the repository when rules-from-base is on, got "${path}"`);
+  }
+  return parts.join("/");
 }
 function buildReviewer(settings) {
   if (settings.modelEndpoint === "") return void 0;
@@ -882,13 +910,16 @@ async function run(deps) {
   const settings = cli ? settingsFromArgs(argv, env) : settingsFromInputs(env);
   if (settings.modelApiKey !== "" && inActions) log(`::add-mask::${settings.modelApiKey}`);
   const workspace = env.GITHUB_WORKSPACE ?? process.cwd();
-  const rules = loadRules((0, import_node_path.resolve)(workspace, settings.rulesPath));
+  let rules;
   const reviewer = deps.reviewer ?? buildReviewer(settings);
   let diffText;
   let target = null;
   let github;
   if (settings.diffFile !== "") {
     diffText = settings.diffFile === "-" ? (deps.readStdin ?? (() => (0, import_node_fs.readFileSync)(0, "utf8")))() : (0, import_node_fs.readFileSync)((0, import_node_path.resolve)(workspace, settings.diffFile), "utf8");
+    if (settings.rulesFromBase) {
+      log("rules-from-base has no effect with diff-file; reading rules from the workspace.");
+    }
   } else {
     const event = JSON.parse(
       env.GITHUB_EVENT_PATH ? (0, import_node_fs.readFileSync)(env.GITHUB_EVENT_PATH, "utf8") : "{}"
@@ -907,8 +938,20 @@ async function run(deps) {
     }
     github = deps.github ?? createRestClient({ token: settings.githubToken, apiUrl: env.GITHUB_API_URL || void 0 });
     target = { pr: { owner, repo, number }, sha };
+    if (settings.rulesFromBase) {
+      const baseSha = event.pull_request?.base?.sha;
+      if (!baseSha) throw new Error("rules-from-base is on but the event has no pull_request.base.sha");
+      const path = repoRelativePath(settings.rulesPath);
+      const text = await github.getFileContent({ owner, repo }, path, baseSha);
+      if (text === null) {
+        throw new Error(`rules file ${path} does not exist on the base commit ${baseSha.slice(0, 12)}`);
+      }
+      rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`);
+      log(`Read ${rules.length} rule(s) from ${path} on the base commit ${baseSha.slice(0, 12)}.`);
+    }
     diffText = await github.getPullRequestDiff(target.pr);
   }
+  rules ??= loadRules((0, import_node_path.resolve)(workspace, settings.rulesPath));
   const files = parseDiff(diffText);
   const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });
   if (settings.json) {
@@ -979,6 +1022,7 @@ if (require.main === module) {
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   USAGE,
+  repoRelativePath,
   run,
   settingsFromArgs,
   settingsFromInputs

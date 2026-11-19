@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, path scoping, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests and a dry-run/command-line mode all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks, path scoping, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and a dry-run/command-line mode all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -111,6 +111,7 @@ See [examples/.ai-review.md](examples/.ai-review.md) for a complete file.
 | Input | Default | Description |
 | --- | --- | --- |
 | `rules` | `.ai-review.md` | Path to the rules file. |
+| `rules-from-base` | `false` | Read the rules file from the pull request's base commit through the GitHub API instead of the workspace. See [Protecting the rules](#protecting-the-rules). |
 | `confidence-threshold` | `0.8` | Findings below this are not reported. |
 | `max-comments` | `20` | Cap on inline comments per run; the most confident findings are kept. |
 | `github-token` | `${{ github.token }}` | Used to read the diff and post the review. |
@@ -125,6 +126,23 @@ See [examples/.ai-review.md](examples/.ai-review.md) for a complete file.
 Outputs: `findings-count` and `comments-posted`. A table of findings is also written to the job summary.
 
 Comments are posted only when the action runs inside GitHub Actions on a `pull_request` event with `dry-run` off and no `diff-file`. Each comment carries a hidden marker, so re-running on the same pull request does not repeat a comment that is already on that line.
+
+## Protecting the rules
+
+By default the rules file is read from the workspace, which on a `pull_request` event is the pull request's own code. A pull request can therefore weaken or delete the rules it is reviewed against. Set `rules-from-base: "true"` to read the file from the pull request's base commit instead:
+
+```yaml
+      - uses: narayana006/ai-pr-reviewer-action@main
+        with:
+          rules: .ai-review.md
+          rules-from-base: "true"
+```
+
+- The file is fetched with the job's token from `GET /repos/{owner}/{repo}/contents/{rules}?ref={base sha}`, so the checkout step is not needed for the rules (it is harmless to keep).
+- `rules` must then be a path inside the repository; absolute paths and `..` are refused.
+- If the base commit has no such file, the run fails. A pull request that adds the rules file for the first time is reviewed only after the file is on the base branch.
+- Changes to the rules in the pull request itself take effect for later pull requests, once merged.
+- With `diff-file` there is no pull request, so the rules are read from the workspace and a log line says so.
 
 ## Optional model reviewer
 
@@ -165,6 +183,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [ ] Tagged `v1` release
 - [x] Multi-line findings and suggestions (from the model reviewer; pattern rules stay single-line)
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
+- [x] Reading the rules from the pull request's base commit (`rules-from-base`)
 
 ## Limitations
 
@@ -174,7 +193,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - Diff content is untrusted input to the model. Findings are validated against your rules and the diff, but a model can still be wrong or be steered by text in the diff.
 - GitHub refuses to return very large pull request diffs (roughly more than 300 files); the action fails with GitHub's error in that case.
 - Pull requests from forks get a read-only token, so comments cannot be posted; the action logs a warning and still reports findings in the log and job summary.
-- On `pull_request` events the rules file comes from the pull request's own checkout, so a pull request can change the rules it is reviewed against.
+- On `pull_request` events the rules file comes from the pull request's own checkout unless `rules-from-base` is on, so by default a pull request can change the rules it is reviewed against. Reading from the base commit has been tested against a fake GitHub client only.
 
 ## Development
 

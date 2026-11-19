@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { GitHubApiError } from "../src/github";
-import { run, settingsFromInputs } from "../src/main";
+import { repoRelativePath, run, settingsFromInputs } from "../src/main";
 import { FakeGitHub, fixture, FIXTURES } from "./helpers";
 
 function actionEnv(extra: Record<string, string> = {}) {
@@ -173,4 +173,56 @@ test("command line mistakes are reported", async () => {
   const help = collect();
   assert.equal(await run({ env: {}, argv: ["--help"], log: help.log }), 0);
   assert.match(help.lines[0]!, /^Usage:/);
+});
+
+const BASE_SHA = "fedcba9876543210fedcba9876543210fedcba98";
+
+test("rules-from-base reads the rules from the base commit, not the workspace", async () => {
+  const { env } = actionEnv({ "INPUT_RULES-FROM-BASE": "true", INPUT_RULES: "./config/rules.md" });
+  const github = new FakeGitHub(fixture("sample.diff"));
+  // Only one rule on the base commit, so only its findings are reported.
+  github.files.set(
+    `${BASE_SHA}:config/rules.md`,
+    "## No console.log\n- paths: src/**\n- exclude: src/**/*.test.ts\n- pattern: `console\\.log\\(`\n\nUse the logger.\n",
+  );
+  const { log, lines } = collect();
+  const code = await run({ env, argv: [], log, github });
+
+  assert.equal(code, 0);
+  assert.deepEqual(github.fileRequests, [
+    { repo: { owner: "example-org", repo: "shop-service" }, path: "config/rules.md", ref: BASE_SHA },
+  ]);
+  assert.equal(github.reviews[0]!.comments.length, 1);
+  assert.equal(github.reviews[0]!.comments[0]!.path, "src/billing/invoice.ts");
+  assert.ok(lines.includes("Read 1 rule(s) from config/rules.md on the base commit fedcba987654."));
+});
+
+test("rules-from-base fails clearly when the base commit has no rules file", async () => {
+  const { env } = actionEnv({ "INPUT_RULES-FROM-BASE": "true" });
+  const github = new FakeGitHub(fixture("sample.diff"));
+  await assert.rejects(
+    run({ env, argv: [], log: collect().log, github }),
+    /rules file rules\.md does not exist on the base commit fedcba987654/,
+  );
+  assert.equal(github.reviews.length, 0);
+});
+
+test("rules-from-base refuses paths outside the repository", async () => {
+  assert.equal(repoRelativePath("./.github//ai-review.md"), ".github/ai-review.md");
+  assert.throws(() => repoRelativePath("../rules.md"), /inside the repository/);
+  assert.throws(() => repoRelativePath("/etc/rules.md"), /inside the repository/);
+  const { env } = actionEnv({ "INPUT_RULES-FROM-BASE": "true", INPUT_RULES: "../rules.md" });
+  const github = new FakeGitHub(fixture("sample.diff"));
+  await assert.rejects(run({ env, argv: [], log: collect().log, github }), /inside the repository/);
+  assert.equal(github.fileRequests.length, 0);
+});
+
+test("rules-from-base falls back to the workspace when reviewing a diff file", async () => {
+  const { env, output } = actionEnv({ "INPUT_RULES-FROM-BASE": "true", "INPUT_DIFF-FILE": "sample.diff" });
+  const github = new FakeGitHub("");
+  const { log, lines } = collect();
+  assert.equal(await run({ env, argv: [], log, github }), 0);
+  assert.equal(github.fileRequests.length, 0);
+  assert.ok(lines.some((l) => l.startsWith("rules-from-base has no effect with diff-file")));
+  assert.match(readFileSync(output, "utf8"), /findings-count=4/);
 });

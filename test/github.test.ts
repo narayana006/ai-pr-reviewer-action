@@ -72,3 +72,25 @@ test("sends start_line and start_side for multi-line comments", async () => {
     { path: "src/a.ts", start_line: 10, start_side: "RIGHT", line: 12, side: "RIGHT", body: "note" },
   ]);
 });
+
+test("reads a file at a commit in raw format and returns null when it is missing", async () => {
+  const { fetch, calls } = fakeFetch([{ body: "## Rule\n" }, { status: 404, body: '{"message":"Not Found"}' }]);
+  const client = createRestClient({ token: "t", fetch });
+  const repo = { owner: "example-org", repo: "shop-service" };
+  assert.equal(await client.getFileContent(repo, "config/review rules.md", "abc123"), "## Rule\n");
+  assert.equal(
+    calls[0]!.url,
+    "https://api.github.com/repos/example-org/shop-service/contents/config/review%20rules.md?ref=abc123",
+  );
+  assert.equal(calls[0]!.headers.accept, "application/vnd.github.raw+json");
+  assert.equal(await client.getFileContent(repo, ".ai-review.md", "abc123"), null);
+});
+
+test("file reads still fail on errors other than 404", async () => {
+  const { fetch } = fakeFetch([{ status: 500, body: "oops" }]);
+  const client = createRestClient({ token: "t", fetch });
+  await assert.rejects(
+    client.getFileContent({ owner: "o", repo: "r" }, "a.md", "main"),
+    /reading a\.md at main failed with HTTP 500/,
+  );
+});

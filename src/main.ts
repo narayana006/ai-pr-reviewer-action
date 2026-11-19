@@ -20,6 +20,7 @@ import { parseRules, type Rule } from "./rules";
 
 export interface Settings {
   rulesPath: string;
+  rulesFromBase: boolean;
   threshold: number;
   maxComments: number;
   diffFile: string;
@@ -51,6 +52,7 @@ export function settingsFromInputs(env: Env): Settings {
     (env[`INPUT_${name.toUpperCase()}`] ?? "").trim() || fallback;
   return {
     rulesPath: input("rules", ".ai-review.md"),
+    rulesFromBase: isTrue(input("rules-from-base", "false")),
     threshold: parseNumber("confidence-threshold", input("confidence-threshold", "0.8"), 0, 1),
     maxComments: Math.floor(parseNumber("max-comments", input("max-comments", "20"), 1, 100)),
     diffFile: input("diff-file"),
@@ -89,6 +91,7 @@ AI_REVIEW_MODEL_API_KEY environment variable.`;
 export function settingsFromArgs(argv: string[], env: Env): Settings {
   const settings: Settings = {
     rulesPath: ".ai-review.md",
+    rulesFromBase: false,
     threshold: 0.8,
     maxComments: 20,
     diffFile: "",
@@ -131,11 +134,28 @@ function loadRules(path: string): Rule[] {
   } catch {
     throw new Error(`rules file not found: ${path}`);
   }
+  return parseRuleText(text, path);
+}
+
+function parseRuleText(text: string, path: string): Rule[] {
   const rules = parseRules(text);
   if (rules.length === 0) {
     throw new Error(`${path} has no rules (each rule starts with a "## " heading)`);
   }
   return rules;
+}
+
+/**
+ * Turns the `rules` input into a path inside the repository, for reading it
+ * through the GitHub contents API. Absolute paths and `..` are refused because
+ * they cannot name a file in the repository.
+ */
+export function repoRelativePath(path: string): string {
+  const parts = path.replace(/\\/g, "/").split("/").filter((p) => p !== "" && p !== ".");
+  if (path.startsWith("/") || parts.length === 0 || parts.includes("..")) {
+    throw new Error(`rules must be a path inside the repository when rules-from-base is on, got "${path}"`);
+  }
+  return parts.join("/");
 }
 
 function buildReviewer(settings: Settings): ModelReviewer | undefined {
@@ -149,7 +169,7 @@ function buildReviewer(settings: Settings): ModelReviewer | undefined {
 }
 
 interface PullRequestEvent {
-  pull_request?: { number?: number; head?: { sha?: string } };
+  pull_request?: { number?: number; head?: { sha?: string }; base?: { sha?: string } };
   repository?: { name?: string; owner?: { login?: string } };
 }
 
@@ -178,7 +198,7 @@ export async function run(deps: RunDeps): Promise<number> {
   if (settings.modelApiKey !== "" && inActions) log(`::add-mask::${settings.modelApiKey}`);
 
   const workspace = env.GITHUB_WORKSPACE ?? process.cwd();
-  const rules = loadRules(resolve(workspace, settings.rulesPath));
+  let rules: Rule[] | undefined;
   const reviewer = deps.reviewer ?? buildReviewer(settings);
 
   let diffText: string;
@@ -190,6 +210,9 @@ export async function run(deps: RunDeps): Promise<number> {
       settings.diffFile === "-"
         ? (deps.readStdin ?? (() => readFileSync(0, "utf8")))()
         : readFileSync(resolve(workspace, settings.diffFile), "utf8");
+    if (settings.rulesFromBase) {
+      log("rules-from-base has no effect with diff-file; reading rules from the workspace.");
+    }
   } else {
     const event = JSON.parse(
       env.GITHUB_EVENT_PATH ? readFileSync(env.GITHUB_EVENT_PATH, "utf8") : "{}",
@@ -210,8 +233,20 @@ export async function run(deps: RunDeps): Promise<number> {
       deps.github ??
       createRestClient({ token: settings.githubToken, apiUrl: env.GITHUB_API_URL || undefined });
     target = { pr: { owner, repo, number }, sha };
+    if (settings.rulesFromBase) {
+      const baseSha = event.pull_request?.base?.sha;
+      if (!baseSha) throw new Error("rules-from-base is on but the event has no pull_request.base.sha");
+      const path = repoRelativePath(settings.rulesPath);
+      const text = await github.getFileContent({ owner, repo }, path, baseSha);
+      if (text === null) {
+        throw new Error(`rules file ${path} does not exist on the base commit ${baseSha.slice(0, 12)}`);
+      }
+      rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`);
+      log(`Read ${rules.length} rule(s) from ${path} on the base commit ${baseSha.slice(0, 12)}.`);
+    }
     diffText = await github.getPullRequestDiff(target.pr);
   }
+  rules ??= loadRules(resolve(workspace, settings.rulesPath));
 
   const files = parseDiff(diffText);
   const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });

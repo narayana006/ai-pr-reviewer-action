@@ -22,8 +22,15 @@ export interface ReviewComment {
   body: string;
 }
 
+export interface RepoRef {
+  owner: string;
+  repo: string;
+}
+
 export interface GitHubClient {
   getPullRequestDiff(pr: PullRequestRef): Promise<string>;
+  /** Raw content of a file at a commit, or null when the file does not exist there. */
+  getFileContent(repo: RepoRef, path: string, ref: string): Promise<string | null>;
   listReviewComments(pr: PullRequestRef): Promise<ExistingComment[]>;
   createReview(
     pr: PullRequestRef,
@@ -80,12 +87,27 @@ export function createRestClient(options: RestClientOptions): GitHubClient {
     return text;
   }
 
-  const base = (pr: PullRequestRef) =>
-    `/repos/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}/pulls/${pr.number}`;
+  const repoPath = (r: RepoRef) => `/repos/${encodeURIComponent(r.owner)}/${encodeURIComponent(r.repo)}`;
+  const base = (pr: PullRequestRef) => `${repoPath(pr)}/pulls/${pr.number}`;
 
   return {
     getPullRequestDiff(pr) {
       return call("fetching the pull request diff", "GET", base(pr), "application/vnd.github.diff");
+    },
+
+    async getFileContent(repo, path, ref) {
+      const encodedPath = path.split("/").map(encodeURIComponent).join("/");
+      try {
+        return await call(
+          `reading ${path} at ${ref}`,
+          "GET",
+          `${repoPath(repo)}/contents/${encodedPath}?ref=${encodeURIComponent(ref)}`,
+          "application/vnd.github.raw+json",
+        );
+      } catch (err) {
+        if (err instanceof GitHubApiError && err.status === 404) return null;
+        throw err;
+      }
     },
 
     async listReviewComments(pr) {
