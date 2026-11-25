@@ -73,3 +73,19 @@ test("ignores removed lines, context lines, deleted files and binary files", () 
   const [rule] = parseRules("## No console\n- pattern: console\\.log\n");
   assert.deepEqual(runRuleChecks(parseDiff(diff), [rule!]), []);
 });
+
+test("`unless` suppresses matches on lines that also match it", () => {
+  const diff = [
+    "diff --git a/src/a.ts b/src/a.ts",
+    "--- a/src/a.ts",
+    "+++ b/src/a.ts",
+    "@@ -1,1 +1,3 @@",
+    " const x = 1;",
+    "+// TODO fix later",
+    "+// TODO(#42) tracked",
+    "",
+  ].join("\n");
+  const rule = parseRules("## TODOs need an issue\n- pattern: `TODO`\n- unless: `TODO\\(#\\d+\\)`\n");
+  const found = runRuleChecks(parseDiff(diff), rule).map((f) => f.line);
+  assert.deepEqual(found, [2]);
+});

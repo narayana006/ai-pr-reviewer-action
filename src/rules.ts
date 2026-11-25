@@ -26,6 +26,8 @@ export interface Rule {
   exclude: string[];
   /** Compiled `pattern` setting, when present. */
   pattern?: RegExp;
+  /** Lines that also match this are not reported by the rule's `pattern`. */
+  unless?: RegExp;
   /** Replacement text for a suggested fix (supports $1 style groups). */
   replace?: string;
   /** Comment text; falls back to the description. */
@@ -48,6 +50,7 @@ const KNOWN_KEYS = new Set([
   "paths",
   "exclude",
   "pattern",
+  "unless",
   "ignore-case",
   "replace",
   "message",
@@ -109,6 +112,20 @@ function finish(draft: Draft): Rule {
       rule.pattern = new RegExp(source, ignoreCase ? "i" : "");
     } catch (err) {
       throw new RuleError(`invalid pattern: ${(err as Error).message}`, pattern.line);
+    }
+  }
+
+  const unless = get("unless");
+  if (unless) {
+    if (!rule.pattern) {
+      throw new RuleError("unless needs a pattern in the same rule", unless.line);
+    }
+    const source = stripCode(unless.value);
+    if (source === "") throw new RuleError("unless is empty", unless.line);
+    try {
+      rule.unless = new RegExp(source, rule.pattern.flags);
+    } catch (err) {
+      throw new RuleError(`invalid unless pattern: ${(err as Error).message}`, unless.line);
     }
   }
 

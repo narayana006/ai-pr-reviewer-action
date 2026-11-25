@@ -31,6 +31,7 @@ export function runRuleChecks(files: FileDiff[], rules: Rule[]): Finding[] {
       for (const rule of applicable) {
         const pattern = rule.pattern!;
         if (!pattern.test(line.content)) continue;
+        if (rule.unless?.test(line.content)) continue;
         const finding: Finding = {
           rule: rule.name,
           path: file.path,

@@ -95,6 +95,7 @@ Every `## ` heading starts a rule. Bullets of the form `- key: value` under the 
 | `paths` | Comma-separated globs the rule applies to. Default: every file. |
 | `exclude` | Comma-separated globs to skip. Wins over `paths`. |
 | `pattern` | JavaScript regular expression tested against each added line. Backticks around it are optional. |
+| `unless` | Regular expression (same flags as `pattern`). A line that matches `pattern` but also matches `unless` is not reported, for example `pattern: TODO` with `unless: TODO\(#\d+\)`. Needs `pattern`. Applies to pattern checks only. |
 | `ignore-case` | `true` to match the pattern case-insensitively. |
 | `replace` | Replacement for the matched text (`$1` groups work). Produces a GitHub suggestion the author can apply with one click. Needs `pattern`. |
 | `message` | Comment text. Default: the rule's description. |
@@ -182,6 +183,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [ ] Verified against a live pull request and a real model endpoint
 - [ ] Tagged `v1` release
 - [x] Multi-line findings and suggestions (from the model reviewer; pattern rules stay single-line)
+- [x] `unless` setting to exempt lines from a pattern rule
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
 

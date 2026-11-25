@@ -307,6 +307,7 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "paths",
   "exclude",
   "pattern",
+  "unless",
   "ignore-case",
   "replace",
   "message",
@@ -352,6 +353,19 @@ function finish(draft) {
       rule.pattern = new RegExp(source, ignoreCase ? "i" : "");
     } catch (err) {
       throw new RuleError(`invalid pattern: ${err.message}`, pattern.line);
+    }
+  }
+  const unless = get("unless");
+  if (unless) {
+    if (!rule.pattern) {
+      throw new RuleError("unless needs a pattern in the same rule", unless.line);
+    }
+    const source = stripCode(unless.value);
+    if (source === "") throw new RuleError("unless is empty", unless.line);
+    try {
+      rule.unless = new RegExp(source, rule.pattern.flags);
+    } catch (err) {
+      throw new RuleError(`invalid unless pattern: ${err.message}`, unless.line);
     }
   }
   const replace = get("replace");
@@ -671,6 +685,7 @@ function runRuleChecks(files, rules) {
       for (const rule of applicable) {
         const pattern = rule.pattern;
         if (!pattern.test(line.content)) continue;
+        if (rule.unless?.test(line.content)) continue;
         const finding = {
           rule: rule.name,
           path: file.path,

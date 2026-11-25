@@ -96,3 +96,11 @@ test("exclude wins over paths, and no paths means every file", () => {
   assert.equal(ruleApplies(scoped!, "docs/a.md"), false);
   assert.equal(ruleApplies(open!, "anything/at/all.txt"), true);
 });
+
+test("parses `unless` with the pattern's flags and rejects it without a pattern", () => {
+  const [rule] = parseRules("## R\n- pattern: `TODO`\n- unless: `todo\\(#\\d+\\)`\n- ignore-case: true\n");
+  assert.equal(rule!.unless!.source, "todo\\(#\\d+\\)");
+  assert.equal(rule!.unless!.flags, "i");
+  assert.throws(() => parseRules("## R\n- unless: x\n"), /unless needs a pattern/);
+  assert.throws(() => parseRules("## R\n- pattern: a\n- unless: (\n"), /invalid unless pattern/);
+});
