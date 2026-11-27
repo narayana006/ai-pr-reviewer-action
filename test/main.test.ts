@@ -4,7 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { GitHubApiError } from "../src/github";
-import { repoRelativePath, run, settingsFromInputs } from "../src/main";
+import { excludeFiles, parseGlobList, repoRelativePath, run, settingsFromInputs } from "../src/main";
+import { parseDiff } from "../src/diff";
 import { FakeGitHub, fixture, FIXTURES } from "./helpers";
 
 function actionEnv(extra: Record<string, string> = {}) {
@@ -225,4 +226,28 @@ test("rules-from-base falls back to the workspace when reviewing a diff file", a
   assert.equal(github.fileRequests.length, 0);
   assert.ok(lines.some((l) => l.startsWith("rules-from-base has no effect with diff-file")));
   assert.match(readFileSync(output, "utf8"), /findings-count=4/);
+});
+
+test("exclude globs are parsed from commas and newlines", () => {
+  assert.deepEqual(parseGlobList(" dist/**, *.lock\n docs/ ,,"), ["dist/**", "*.lock", "docs/"]);
+  assert.deepEqual(settingsFromInputs({ INPUT_EXCLUDE: "a/**\nb.md" }).exclude, ["a/**", "b.md"]);
+  assert.deepEqual(settingsFromInputs({}).exclude, []);
+});
+
+test("excludeFiles drops matching files and keeps the rest", () => {
+  const files = parseDiff(fixture("sample.diff"));
+  const kept = excludeFiles(files, ["docs/**", "src/**/*.test.ts"]).map((f) => f.path);
+  assert.deepEqual(kept, ["src/billing/invoice.ts"]);
+  assert.equal(excludeFiles(files, []).length, files.length);
+});
+
+test("--exclude removes a file from the CLI report", async () => {
+  const rulesPath = join(FIXTURES, "rules.md");
+  const diffPath = join(FIXTURES, "sample.diff");
+  const out = collect();
+  await run({ env: {}, argv: ["--diff", diffPath, "--rules", rulesPath, "--exclude", "docs/**"], log: out.log });
+  const text = out.lines.join("\n");
+  assert.match(text, /Skipped 1 file\(s\) matching exclude/);
+  assert.doesNotMatch(text, /docs\/setup\.md:/);
+  assert.match(text, /src\/billing\/invoice\.ts:18/);
 });

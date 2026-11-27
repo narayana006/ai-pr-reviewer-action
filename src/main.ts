@@ -12,15 +12,17 @@
 
 import { appendFileSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
-import { parseDiff } from "./diff";
+import { parseDiff, type FileDiff } from "./diff";
 import { createRestClient, GitHubApiError, type GitHubClient } from "./github";
 import { createHttpReviewer, type ModelReviewer } from "./model";
 import { findingLocation, formatReport, postReview, reviewDiff, type ReviewResult } from "./review";
-import { parseRules, type Rule } from "./rules";
+import { globToRegExp, parseRules, type Rule } from "./rules";
 
 export interface Settings {
   rulesPath: string;
   rulesFromBase: boolean;
+  /** Globs for files that are never reviewed, whatever the rules say. */
+  exclude: string[];
   threshold: number;
   maxComments: number;
   diffFile: string;
@@ -35,6 +37,18 @@ export interface Settings {
 }
 
 type Env = Record<string, string | undefined>;
+
+/** Splits a comma- or newline-separated list of globs, dropping blanks. */
+export function parseGlobList(text: string): string[] {
+  return text.split(/[,\n]/).map((g) => g.trim()).filter((g) => g !== "");
+}
+
+/** Removes files matching any of the globs from the diff to review. */
+export function excludeFiles(files: FileDiff[], globs: string[]): FileDiff[] {
+  if (globs.length === 0) return files;
+  const patterns = globs.map((g) => globToRegExp(g));
+  return files.filter((f) => !patterns.some((p) => p.test(f.path)));
+}
 
 function parseNumber(name: string, value: string, min: number, max: number): number {
   const parsed = Number(value);
@@ -53,6 +67,7 @@ export function settingsFromInputs(env: Env): Settings {
   return {
     rulesPath: input("rules", ".ai-review.md"),
     rulesFromBase: isTrue(input("rules-from-base", "false")),
+    exclude: parseGlobList(input("exclude")),
     threshold: parseNumber("confidence-threshold", input("confidence-threshold", "0.8"), 0, 1),
     maxComments: Math.floor(parseNumber("max-comments", input("max-comments", "20"), 1, 100)),
     diffFile: input("diff-file"),
@@ -77,6 +92,7 @@ findings. Nothing is posted anywhere in this mode.
 Options:
   --diff <file>             unified diff to review, "-" for standard input
   --rules <file>            rules file (default: .ai-review.md)
+  --exclude <globs>         comma-separated globs of files to skip (repeatable)
   --threshold <0..1>        minimum confidence to report (default: 0.8)
   --json                    print findings as JSON
   --fail-on-findings        exit with status 1 when there are findings
@@ -92,6 +108,7 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
   const settings: Settings = {
     rulesPath: ".ai-review.md",
     rulesFromBase: false,
+    exclude: [],
     threshold: 0.8,
     maxComments: 20,
     diffFile: "",
@@ -113,6 +130,7 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     };
     if (arg === "--diff") settings.diffFile = value();
     else if (arg === "--rules") settings.rulesPath = value();
+    else if (arg === "--exclude") settings.exclude.push(...parseGlobList(value()));
     else if (arg === "--threshold") settings.threshold = parseNumber("--threshold", value(), 0, 1);
     else if (arg === "--json") settings.json = true;
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
@@ -248,7 +266,11 @@ export async function run(deps: RunDeps): Promise<number> {
   }
   rules ??= loadRules(resolve(workspace, settings.rulesPath));
 
-  const files = parseDiff(diffText);
+  const allFiles = parseDiff(diffText);
+  const files = excludeFiles(allFiles, settings.exclude);
+  if (files.length < allFiles.length) {
+    log(`Skipped ${allFiles.length - files.length} file(s) matching exclude.`);
+  }
   const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });
 
   if (settings.json) {

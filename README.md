@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, path scoping, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and a dry-run/command-line mode all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and a dry-run/command-line mode all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -84,7 +84,7 @@ src/billing/invoice.ts:22  [No hard-coded credentials]  confidence 0.85  (rule)
 
 The dropped finding is a `TODO` rule with confidence 0.6; add `--threshold 0.5` to see it. The `console.log` added to `invoice.test.ts` is not reported because that rule excludes test files. To review your own work: `git diff main... | node dist/index.js --diff - --rules .ai-review.md`.
 
-Other options: `--json` for machine-readable output, `--fail-on-findings` for a non-zero exit status, `--help` for the full list.
+Other options: `--exclude 'docs/**,*.lock'` to skip files, `--json` for machine-readable output, `--fail-on-findings` for a non-zero exit status, `--help` for the full list.
 
 ## Writing rules
 
@@ -113,6 +113,7 @@ See [examples/.ai-review.md](examples/.ai-review.md) for a complete file.
 | --- | --- | --- |
 | `rules` | `.ai-review.md` | Path to the rules file. |
 | `rules-from-base` | `false` | Read the rules file from the pull request's base commit through the GitHub API instead of the workspace. See [Protecting the rules](#protecting-the-rules). |
+| `exclude` | | Comma- or newline-separated globs of files that are never reviewed (for example `dist/**, package-lock.json`). Applies to every rule and to the model reviewer, so excluded files are also not sent to the model. Same glob syntax as in rules. |
 | `confidence-threshold` | `0.8` | Findings below this are not reported. |
 | `max-comments` | `20` | Cap on inline comments per run; the most confident findings are kept. |
 | `github-token` | `${{ github.token }}` | Used to read the diff and post the review. |
@@ -186,6 +187,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] `unless` setting to exempt lines from a pattern rule
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
+- [x] Global `exclude` input to skip generated or vendored files for all rules and the model
 
 ## Limitations
 

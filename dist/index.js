@@ -21,6 +21,8 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var main_exports = {};
 __export(main_exports, {
   USAGE: () => USAGE,
+  excludeFiles: () => excludeFiles,
+  parseGlobList: () => parseGlobList,
   repoRelativePath: () => repoRelativePath,
   run: () => run,
   settingsFromArgs: () => settingsFromArgs,
@@ -799,6 +801,14 @@ function formatReport(result, threshold) {
 }
 
 // src/main.ts
+function parseGlobList(text) {
+  return text.split(/[,\n]/).map((g) => g.trim()).filter((g) => g !== "");
+}
+function excludeFiles(files, globs) {
+  if (globs.length === 0) return files;
+  const patterns = globs.map((g) => globToRegExp(g));
+  return files.filter((f) => !patterns.some((p) => p.test(f.path)));
+}
 function parseNumber(name, value, min, max) {
   const parsed = Number(value);
   if (value.trim() === "" || !Number.isFinite(parsed) || parsed < min || parsed > max) {
@@ -812,6 +822,7 @@ function settingsFromInputs(env) {
   return {
     rulesPath: input("rules", ".ai-review.md"),
     rulesFromBase: isTrue(input("rules-from-base", "false")),
+    exclude: parseGlobList(input("exclude")),
     threshold: parseNumber("confidence-threshold", input("confidence-threshold", "0.8"), 0, 1),
     maxComments: Math.floor(parseNumber("max-comments", input("max-comments", "20"), 1, 100)),
     diffFile: input("diff-file"),
@@ -835,6 +846,7 @@ findings. Nothing is posted anywhere in this mode.
 Options:
   --diff <file>             unified diff to review, "-" for standard input
   --rules <file>            rules file (default: .ai-review.md)
+  --exclude <globs>         comma-separated globs of files to skip (repeatable)
   --threshold <0..1>        minimum confidence to report (default: 0.8)
   --json                    print findings as JSON
   --fail-on-findings        exit with status 1 when there are findings
@@ -849,6 +861,7 @@ function settingsFromArgs(argv, env) {
   const settings = {
     rulesPath: ".ai-review.md",
     rulesFromBase: false,
+    exclude: [],
     threshold: 0.8,
     maxComments: 20,
     diffFile: "",
@@ -870,6 +883,7 @@ function settingsFromArgs(argv, env) {
     };
     if (arg === "--diff") settings.diffFile = value();
     else if (arg === "--rules") settings.rulesPath = value();
+    else if (arg === "--exclude") settings.exclude.push(...parseGlobList(value()));
     else if (arg === "--threshold") settings.threshold = parseNumber("--threshold", value(), 0, 1);
     else if (arg === "--json") settings.json = true;
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
@@ -967,7 +981,11 @@ async function run(deps) {
     diffText = await github.getPullRequestDiff(target.pr);
   }
   rules ??= loadRules((0, import_node_path.resolve)(workspace, settings.rulesPath));
-  const files = parseDiff(diffText);
+  const allFiles = parseDiff(diffText);
+  const files = excludeFiles(allFiles, settings.exclude);
+  if (files.length < allFiles.length) {
+    log(`Skipped ${allFiles.length - files.length} file(s) matching exclude.`);
+  }
   const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });
   if (settings.json) {
     log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length }, null, 2));
@@ -1037,6 +1055,8 @@ if (require.main === module) {
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   USAGE,
+  excludeFiles,
+  parseGlobList,
   repoRelativePath,
   run,
   settingsFromArgs,
