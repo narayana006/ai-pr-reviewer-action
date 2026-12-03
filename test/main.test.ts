@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { GitHubApiError } from "../src/github";
-import { excludeFiles, parseGlobList, repoRelativePath, run, settingsFromInputs } from "../src/main";
+import { describeRules, excludeFiles, parseGlobList, repoRelativePath, run, settingsFromInputs } from "../src/main";
 import { parseDiff } from "../src/diff";
 import { FakeGitHub, fixture, FIXTURES } from "./helpers";
 
@@ -250,4 +250,48 @@ test("--exclude removes a file from the CLI report", async () => {
   assert.match(text, /Skipped 1 file\(s\) matching exclude/);
   assert.doesNotMatch(text, /docs\/setup\.md:/);
   assert.match(text, /src\/billing\/invoice\.ts:18/);
+});
+
+test("--check-rules lists the rules without needing a diff", async () => {
+  const { lines, log } = collect();
+  const code = await run({
+    env: { GITHUB_WORKSPACE: FIXTURES },
+    argv: ["--check-rules", "--rules", "rules.md"],
+    log,
+  });
+  assert.equal(code, 0);
+  assert.match(lines[lines.length - 1]!, /^\d+ rule\(s\) OK: \d+ with a pattern, \d+ model only\.$/);
+  assert.ok(lines.length > 1);
+  assert.ok(lines.slice(0, -1).every((l) => /^line \d+: .+\[.+\]$/.test(l)));
+});
+
+test("--check-rules fails on an invalid rules file", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ai-review-test-"));
+  writeFileSync(join(dir, "bad.md"), "## Broken\n- pattern: (unclosed\n");
+  const { log } = collect();
+  await assert.rejects(
+    run({ env: { GITHUB_WORKSPACE: dir }, argv: ["--check-rules", "--rules", "bad.md"], log }),
+    /line 2: invalid pattern/,
+  );
+  writeFileSync(join(dir, "empty.md"), "# nothing here\n");
+  await assert.rejects(
+    run({ env: { GITHUB_WORKSPACE: dir }, argv: ["--check-rules", "--rules", "empty.md"], log }),
+    /no rules/,
+  );
+  await assert.rejects(
+    run({ env: { GITHUB_WORKSPACE: dir }, argv: ["--check-rules", "--rules", "missing.md"], log }),
+    /not found/,
+  );
+});
+
+test("describeRules summarises scope and options", () => {
+  const lines = describeRules([
+    {
+      name: "A", description: "", paths: ["src/**"], exclude: ["*.test.ts"], pattern: /x/,
+      replace: "y", confidence: 0.9, line: 3,
+    },
+    { name: "B", description: "text", paths: [], exclude: [], confidence: 1, line: 9 },
+  ]);
+  assert.equal(lines[0], "line 3: A  [pattern; confidence 0.90; src/**; exclude *.test.ts; suggests fix]");
+  assert.equal(lines[1], "line 9: B  [model only; confidence 1.00; all files]");
 });

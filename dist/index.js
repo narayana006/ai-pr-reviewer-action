@@ -21,6 +21,7 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var main_exports = {};
 __export(main_exports, {
   USAGE: () => USAGE,
+  describeRules: () => describeRules,
   excludeFiles: () => excludeFiles,
   parseGlobList: () => parseGlobList,
   repoRelativePath: () => repoRelativePath,
@@ -829,6 +830,7 @@ function settingsFromInputs(env) {
     dryRun: isTrue(input("dry-run", "false")),
     failOnFindings: isTrue(input("fail-on-findings", "false")),
     json: false,
+    checkRules: false,
     githubToken: input("github-token"),
     modelEndpoint: input("model-endpoint"),
     modelApiKey: input("model-api-key"),
@@ -846,6 +848,8 @@ findings. Nothing is posted anywhere in this mode.
 Options:
   --diff <file>             unified diff to review, "-" for standard input
   --rules <file>            rules file (default: .ai-review.md)
+  --check-rules             only validate the rules file and list its rules
+                            (no diff needed; exit 1 if the file is invalid)
   --exclude <globs>         comma-separated globs of files to skip (repeatable)
   --threshold <0..1>        minimum confidence to report (default: 0.8)
   --json                    print findings as JSON
@@ -868,6 +872,7 @@ function settingsFromArgs(argv, env) {
     dryRun: true,
     failOnFindings: false,
     json: false,
+    checkRules: false,
     githubToken: "",
     modelEndpoint: "",
     modelApiKey: env.AI_REVIEW_MODEL_API_KEY ?? "",
@@ -885,6 +890,7 @@ function settingsFromArgs(argv, env) {
     else if (arg === "--rules") settings.rulesPath = value();
     else if (arg === "--exclude") settings.exclude.push(...parseGlobList(value()));
     else if (arg === "--threshold") settings.threshold = parseNumber("--threshold", value(), 0, 1);
+    else if (arg === "--check-rules") settings.checkRules = true;
     else if (arg === "--json") settings.json = true;
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
     else if (arg === "--model-endpoint") settings.modelEndpoint = value();
@@ -893,8 +899,20 @@ function settingsFromArgs(argv, env) {
       settings.modelMaxRequests = Math.floor(parseNumber(arg, value(), 1, 20));
     } else throw new Error(`unknown option ${arg}`);
   }
-  if (settings.diffFile === "") throw new Error("--diff is required");
+  if (settings.diffFile === "" && !settings.checkRules) throw new Error("--diff is required");
   return settings;
+}
+function describeRules(rules) {
+  return rules.map((r) => {
+    const kind = r.pattern ? "pattern" : "model only";
+    const scope = r.paths.length > 0 ? r.paths.join(", ") : "all files";
+    const extras = [
+      r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
+      r.unless ? "unless" : "",
+      r.replace !== void 0 ? "suggests fix" : ""
+    ].filter((x) => x !== "");
+    return `line ${r.line}: ${r.name}  [${kind}; confidence ${r.confidence.toFixed(2)}; ${scope}${extras.length > 0 ? "; " + extras.join("; ") : ""}]`;
+  });
 }
 function loadRules(path) {
   let text;
@@ -937,6 +955,14 @@ async function run(deps) {
     return argv.length === 0 ? 2 : 0;
   }
   const settings = cli ? settingsFromArgs(argv, env) : settingsFromInputs(env);
+  if (settings.checkRules) {
+    const path = (0, import_node_path.resolve)(env.GITHUB_WORKSPACE ?? process.cwd(), settings.rulesPath);
+    const rules2 = loadRules(path);
+    const withPattern = rules2.filter((r) => r.pattern).length;
+    for (const line of describeRules(rules2)) log(line);
+    log(`${rules2.length} rule(s) OK: ${withPattern} with a pattern, ${rules2.length - withPattern} model only.`);
+    return 0;
+  }
   if (settings.modelApiKey !== "" && inActions) log(`::add-mask::${settings.modelApiKey}`);
   const workspace = env.GITHUB_WORKSPACE ?? process.cwd();
   let rules;
@@ -1055,6 +1081,7 @@ if (require.main === module) {
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   USAGE,
+  describeRules,
   excludeFiles,
   parseGlobList,
   repoRelativePath,

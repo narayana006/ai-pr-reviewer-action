@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and a dry-run/command-line mode all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and a dry-run/command-line mode and a `--check-rules` validator all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -83,6 +83,23 @@ src/billing/invoice.ts:22  [No hard-coded credentials]  confidence 0.85  (rule)
 ```
 
 The dropped finding is a `TODO` rule with confidence 0.6; add `--threshold 0.5` to see it. The `console.log` added to `invoice.test.ts` is not reported because that rule excludes test files. To review your own work: `git diff main... | node dist/index.js --diff - --rules .ai-review.md`.
+
+Before committing a rules file, check it without any diff:
+
+```bash
+node dist/index.js --check-rules --rules examples/.ai-review.md
+```
+
+```text
+line 6: No console.log in application code  [pattern; confidence 0.95; src/**; exclude src/**/*.test.ts]
+line 14: Use the HTTPS API host  [pattern; confidence 1.00; all files; suggests fix]
+line 19: No hard-coded credentials  [pattern; confidence 0.85; all files]
+line 26: TODO comments need an issue reference  [pattern; confidence 0.60; all files]
+line 31: Money is never a float  [model only; confidence 1.00; src/billing/**]
+5 rule(s) OK: 4 with a pattern, 1 model only.
+```
+
+An invalid regular expression, a bad confidence, a duplicate name, a missing file or a file with no rules prints the error (with the line number) and exits with status 1.
 
 Other options: `--exclude 'docs/**,*.lock'` to skip files, `--json` for machine-readable output, `--fail-on-findings` for a non-zero exit status, `--help` for the full list.
 
@@ -187,6 +204,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] `unless` setting to exempt lines from a pattern rule
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
+- [x] `--check-rules` command to validate a rules file and list what it contains
 - [x] Global `exclude` input to skip generated or vendored files for all rules and the model
 
 ## Limitations
