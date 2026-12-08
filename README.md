@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and a dry-run/command-line mode and a `--check-rules` validator all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode and a `--check-rules` validator all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -124,6 +124,17 @@ A rule with no `pattern` is plain English only. It is skipped by the determinist
 
 See [examples/.ai-review.md](examples/.ai-review.md) for a complete file.
 
+## Suppressing a finding on one line
+
+Put `ai-review-ignore` in a comment on an added line and no rule is reported there. To exempt only some rules, list them after a colon (names are compared ignoring case):
+
+```ts
+console.log(banner); // ai-review-ignore
+const token = "dev-only"; // ai-review-ignore: No hard-coded credentials, TODO comments need an issue reference
+```
+
+The marker works with any comment style (`#`, `//`, `/* ... */`, `<!-- ... -->`). It applies to pattern findings and to model findings; a multi-line model finding is skipped if its first or last line is marked. Only lines added in the pull request are looked at. Skipped findings are counted in the report (`3 skipped by ai-review-ignore`) and in the `--json` output, so they stay visible. Note that the author of a pull request can add the marker, so it is a convenience for known exceptions, not a security control.
+
 ## Inputs and outputs
 
 | Input | Default | Description |
@@ -205,6 +216,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
 - [x] `--check-rules` command to validate a rules file and list what it contains
+- [x] Inline `ai-review-ignore` markers to skip a finding on one line (all rules or named rules)
 - [x] Global `exclude` input to skip generated or vendored files for all rules and the model
 
 ## Limitations

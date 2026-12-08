@@ -134,7 +134,7 @@ test("multi-line findings are posted as range comments and reported as start-end
   assert.equal(comment!.line, 17);
   assert.match(comment!.body, /```suggestion\n {2}const rates = .*\n {2}const subtotalCents/);
 
-  const report = formatReport({ findings: [ranged], belowThreshold: [] }, 0.8);
+  const report = formatReport({ findings: [ranged], belowThreshold: [], ignored: [] }, 0.8);
   assert.match(report, /^src\/billing\/invoice\.ts:16-17 {2}\[Money is never a float\]/);
   assert.match(report, /suggested fix: const rates = .*\n {19} {2}const subtotalCents/);
 });

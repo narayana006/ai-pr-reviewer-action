@@ -305,7 +305,7 @@ export async function run(deps: RunDeps): Promise<number> {
   const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });
 
   if (settings.json) {
-    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length }, null, 2));
+    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length }, null, 2));
   } else {
     log(formatReport(result, settings.threshold));
   }

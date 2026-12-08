@@ -709,6 +709,36 @@ function runRuleChecks(files, rules) {
   return findings;
 }
 
+// src/ignore.ts
+var DIRECTIVE = /ai-review-ignore(?::[ \t]*([^\r\n]*))?/;
+function parseIgnore(line) {
+  const match = DIRECTIVE.exec(line);
+  if (!match) return null;
+  const list = (match[1] ?? "").replace(/\s*(\*\/|-->)\s*$/, "").split(",").map((name) => name.trim().toLowerCase()).filter((name) => name !== "");
+  return list.length === 0 ? "all" : new Set(list);
+}
+function applyIgnores(findings, files) {
+  const ignores = /* @__PURE__ */ new Map();
+  for (const file of files) {
+    if (file.binary) continue;
+    for (const line of addedLines(file)) {
+      const parsed = parseIgnore(line.content);
+      if (parsed) ignores.set(`${file.path}:${line.newLine}`, parsed);
+    }
+  }
+  const kept = [];
+  const ignored = [];
+  for (const finding of findings) {
+    const lines = [finding.line, finding.startLine ?? finding.line];
+    const suppressed = lines.some((n) => {
+      const entry = ignores.get(`${finding.path}:${n}`);
+      return entry === "all" || entry !== void 0 && entry.has(finding.rule.toLowerCase());
+    });
+    (suppressed ? ignored : kept).push(finding);
+  }
+  return { kept, ignored };
+}
+
 // src/review.ts
 var key = (f) => `${f.path}:${f.line}:${f.rule.toLowerCase()}`;
 async function reviewDiff(options) {
@@ -730,10 +760,14 @@ async function reviewDiff(options) {
       modelError = err instanceof Error ? err.message : String(err);
     }
   }
+  const { kept, ignored } = applyIgnores(all, options.files);
+  all.length = 0;
+  all.push(...kept);
   all.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.rule.localeCompare(b.rule));
   const result = {
     findings: all.filter((f) => f.confidence >= options.threshold),
-    belowThreshold: all.filter((f) => f.confidence < options.threshold)
+    belowThreshold: all.filter((f) => f.confidence < options.threshold),
+    ignored
   };
   if (modelError !== void 0) result.modelError = modelError;
   return result;
@@ -793,7 +827,7 @@ function formatReport(result, threshold) {
   }
   const count = result.findings.length;
   lines.push(
-    `${count} finding${count === 1 ? "" : "s"} at or above confidence ${threshold.toFixed(2)}` + (result.belowThreshold.length > 0 ? `, ${result.belowThreshold.length} below the threshold not shown` : "")
+    `${count} finding${count === 1 ? "" : "s"} at or above confidence ${threshold.toFixed(2)}` + (result.belowThreshold.length > 0 ? `, ${result.belowThreshold.length} below the threshold not shown` : "") + (result.ignored.length > 0 ? `, ${result.ignored.length} skipped by ai-review-ignore` : "")
   );
   if (result.modelError !== void 0) {
     lines.push(`model review failed and was skipped: ${result.modelError}`);
@@ -1014,7 +1048,7 @@ async function run(deps) {
   }
   const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });
   if (settings.json) {
-    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length }, null, 2));
+    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length }, null, 2));
   } else {
     log(formatReport(result, settings.threshold));
   }

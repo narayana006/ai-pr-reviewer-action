@@ -2,6 +2,7 @@
 
 import { runRuleChecks, type Finding } from "./checks";
 import type { FileDiff } from "./diff";
+import { applyIgnores } from "./ignore";
 import type { GitHubClient, PullRequestRef, ReviewComment } from "./github";
 import type { ModelReviewer } from "./model";
 import type { Rule } from "./rules";
@@ -11,6 +12,8 @@ export interface ReviewResult {
   findings: Finding[];
   /** Findings dropped for being below the threshold. */
   belowThreshold: Finding[];
+  /** Findings skipped because the line carries an `ai-review-ignore` marker. */
+  ignored: Finding[];
   /** Set when the model reviewer was configured but failed. */
   modelError?: string;
 }
@@ -47,10 +50,14 @@ export async function reviewDiff(options: ReviewOptions): Promise<ReviewResult> 
     }
   }
 
+  const { kept, ignored } = applyIgnores(all, options.files);
+  all.length = 0;
+  all.push(...kept);
   all.sort((a, b) => a.path.localeCompare(b.path) || a.line - b.line || a.rule.localeCompare(b.rule));
   const result: ReviewResult = {
     findings: all.filter((f) => f.confidence >= options.threshold),
     belowThreshold: all.filter((f) => f.confidence < options.threshold),
+    ignored,
   };
   if (modelError !== undefined) result.modelError = modelError;
   return result;
@@ -139,7 +146,8 @@ export function formatReport(result: ReviewResult, threshold: number): string {
     `${count} finding${count === 1 ? "" : "s"} at or above confidence ${threshold.toFixed(2)}` +
       (result.belowThreshold.length > 0
         ? `, ${result.belowThreshold.length} below the threshold not shown`
-        : ""),
+        : "") +
+      (result.ignored.length > 0 ? `, ${result.ignored.length} skipped by ai-review-ignore` : ""),
   );
   if (result.modelError !== undefined) {
     lines.push(`model review failed and was skipped: ${result.modelError}`);
