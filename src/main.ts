@@ -10,13 +10,17 @@
  * request event, with no `diff-file` and with `dry-run` off.
  */
 
-import { appendFileSync, readFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseDiff, type FileDiff } from "./diff";
 import { createRestClient, GitHubApiError, type GitHubClient } from "./github";
 import { createHttpReviewer, type ModelReviewer } from "./model";
 import { findingLocation, formatReport, postReview, reviewDiff, type ReviewResult } from "./review";
 import { globToRegExp, parseRules, type Rule } from "./rules";
+import { toSarif } from "./sarif";
+
+/** Reported as the tool version in SARIF output. */
+export const VERSION = "0.1.0";
 
 export interface Settings {
   rulesPath: string;
@@ -29,6 +33,8 @@ export interface Settings {
   dryRun: boolean;
   failOnFindings: boolean;
   json: boolean;
+  /** Write findings at or above the threshold to this SARIF file (empty: off). */
+  sarifFile: string;
   /** CLI only: validate and list the rules file, then exit. */
   checkRules: boolean;
   githubToken: string;
@@ -76,6 +82,7 @@ export function settingsFromInputs(env: Env): Settings {
     dryRun: isTrue(input("dry-run", "false")),
     failOnFindings: isTrue(input("fail-on-findings", "false")),
     json: false,
+    sarifFile: input("sarif-file"),
     checkRules: false,
     githubToken: input("github-token"),
     modelEndpoint: input("model-endpoint"),
@@ -100,6 +107,7 @@ Options:
   --exclude <globs>         comma-separated globs of files to skip (repeatable)
   --threshold <0..1>        minimum confidence to report (default: 0.8)
   --json                    print findings as JSON
+  --sarif <file>            also write the findings to a SARIF 2.1.0 file
   --fail-on-findings        exit with status 1 when there are findings
   --model-endpoint <url>    also ask a model at this HTTP endpoint
   --model-name <name>       model name sent in the request
@@ -120,6 +128,7 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     dryRun: true,
     failOnFindings: false,
     json: false,
+    sarifFile: "",
     checkRules: false,
     githubToken: "",
     modelEndpoint: "",
@@ -140,6 +149,7 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     else if (arg === "--threshold") settings.threshold = parseNumber("--threshold", value(), 0, 1);
     else if (arg === "--check-rules") settings.checkRules = true;
     else if (arg === "--json") settings.json = true;
+    else if (arg === "--sarif") settings.sarifFile = value();
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
     else if (arg === "--model-endpoint") settings.modelEndpoint = value();
     else if (arg === "--model-name") settings.modelName = value();
@@ -308,6 +318,13 @@ export async function run(deps: RunDeps): Promise<number> {
     log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length }, null, 2));
   } else {
     log(formatReport(result, settings.threshold));
+  }
+  if (settings.sarifFile !== "") {
+    const sarifPath = resolve(workspace, settings.sarifFile);
+    const sarif = toSarif({ rules, findings: result.findings, version: VERSION });
+    writeFileSync(sarifPath, JSON.stringify(sarif, null, 2) + "\n");
+    // Keep standard output pure JSON when --json is on.
+    if (!settings.json) log(`Wrote ${result.findings.length} finding(s) to ${settings.sarifFile} (SARIF).`);
   }
   if (result.modelError !== undefined && inActions) {
     log(`::warning::Model review failed and was skipped: ${result.modelError}`);

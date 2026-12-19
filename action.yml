@@ -34,6 +34,11 @@ inputs:
   fail-on-findings:
     description: When "true", fail the step if any finding meets the threshold.
     default: "false"
+  sarif-file:
+    description: >-
+      Also write the findings at or above the threshold to this SARIF 2.1.0 file (relative to the
+      workspace), for upload to code scanning. Empty (the default) writes nothing.
+    default: ""
   diff-file:
     description: Review this unified diff file instead of the pull request. Nothing is posted when set.
     default: ""

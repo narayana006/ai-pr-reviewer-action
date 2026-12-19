@@ -21,6 +21,7 @@ var __toCommonJS = (mod) => __copyProps(__defProp({}, "__esModule", { value: tru
 var main_exports = {};
 __export(main_exports, {
   USAGE: () => USAGE,
+  VERSION: () => VERSION,
   describeRules: () => describeRules,
   excludeFiles: () => excludeFiles,
   parseGlobList: () => parseGlobList,
@@ -835,7 +836,89 @@ function formatReport(result, threshold) {
   return lines.join("\n");
 }
 
+// src/sarif.ts
+var SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json";
+var TOOL_URI = "https://github.com/narayana006/ai-pr-reviewer-action";
+function ruleId(name) {
+  const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
+  return slug === "" ? "rule" : slug;
+}
+function sarifLevel(confidence) {
+  if (confidence >= 0.9) return "error";
+  if (confidence >= 0.6) return "warning";
+  return "note";
+}
+function messageText(finding) {
+  if (finding.suggestion === void 0) return finding.message;
+  return `${finding.message}
+
+Suggested fix:
+${finding.suggestion}`;
+}
+function toSarif(options) {
+  const ids = /* @__PURE__ */ new Map();
+  const used = /* @__PURE__ */ new Set();
+  const driverRules = options.rules.map((rule) => {
+    let id = ruleId(rule.name);
+    for (let n = 2; used.has(id); n++) id = `${ruleId(rule.name)}-${n}`;
+    used.add(id);
+    ids.set(rule.name.toLowerCase(), id);
+    const descriptor = {
+      id,
+      name: rule.name,
+      shortDescription: { text: rule.name },
+      defaultConfiguration: { level: sarifLevel(rule.confidence) },
+      properties: { confidence: rule.confidence, kind: rule.pattern ? "pattern" : "model" }
+    };
+    const full = rule.message ?? rule.description;
+    if (full) descriptor.fullDescription = { text: full };
+    return descriptor;
+  });
+  const results = options.findings.map((finding) => {
+    const id = ids.get(finding.rule.toLowerCase()) ?? ruleId(finding.rule);
+    const region = { startLine: finding.startLine ?? finding.line };
+    if (finding.startLine !== void 0 && finding.startLine !== finding.line) {
+      region.endLine = finding.line;
+    }
+    const result = {
+      ruleId: id,
+      level: sarifLevel(finding.confidence),
+      message: { text: messageText(finding) },
+      locations: [
+        {
+          physicalLocation: {
+            artifactLocation: { uri: finding.path, uriBaseId: "%SRCROOT%" },
+            region
+          }
+        }
+      ],
+      properties: { confidence: finding.confidence, source: finding.source }
+    };
+    const index = driverRules.findIndex((r) => r.id === id);
+    if (index >= 0) result.ruleIndex = index;
+    return result;
+  });
+  return {
+    $schema: SARIF_SCHEMA,
+    version: "2.1.0",
+    runs: [
+      {
+        tool: {
+          driver: {
+            name: "ai-pr-reviewer-action",
+            informationUri: TOOL_URI,
+            version: options.version,
+            rules: driverRules
+          }
+        },
+        results
+      }
+    ]
+  };
+}
+
 // src/main.ts
+var VERSION = "0.1.0";
 function parseGlobList(text) {
   return text.split(/[,\n]/).map((g) => g.trim()).filter((g) => g !== "");
 }
@@ -864,6 +947,7 @@ function settingsFromInputs(env) {
     dryRun: isTrue(input("dry-run", "false")),
     failOnFindings: isTrue(input("fail-on-findings", "false")),
     json: false,
+    sarifFile: input("sarif-file"),
     checkRules: false,
     githubToken: input("github-token"),
     modelEndpoint: input("model-endpoint"),
@@ -887,6 +971,7 @@ Options:
   --exclude <globs>         comma-separated globs of files to skip (repeatable)
   --threshold <0..1>        minimum confidence to report (default: 0.8)
   --json                    print findings as JSON
+  --sarif <file>            also write the findings to a SARIF 2.1.0 file
   --fail-on-findings        exit with status 1 when there are findings
   --model-endpoint <url>    also ask a model at this HTTP endpoint
   --model-name <name>       model name sent in the request
@@ -906,6 +991,7 @@ function settingsFromArgs(argv, env) {
     dryRun: true,
     failOnFindings: false,
     json: false,
+    sarifFile: "",
     checkRules: false,
     githubToken: "",
     modelEndpoint: "",
@@ -926,6 +1012,7 @@ function settingsFromArgs(argv, env) {
     else if (arg === "--threshold") settings.threshold = parseNumber("--threshold", value(), 0, 1);
     else if (arg === "--check-rules") settings.checkRules = true;
     else if (arg === "--json") settings.json = true;
+    else if (arg === "--sarif") settings.sarifFile = value();
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
     else if (arg === "--model-endpoint") settings.modelEndpoint = value();
     else if (arg === "--model-name") settings.modelName = value();
@@ -1052,6 +1139,12 @@ async function run(deps) {
   } else {
     log(formatReport(result, settings.threshold));
   }
+  if (settings.sarifFile !== "") {
+    const sarifPath = (0, import_node_path.resolve)(workspace, settings.sarifFile);
+    const sarif = toSarif({ rules, findings: result.findings, version: VERSION });
+    (0, import_node_fs.writeFileSync)(sarifPath, JSON.stringify(sarif, null, 2) + "\n");
+    if (!settings.json) log(`Wrote ${result.findings.length} finding(s) to ${settings.sarifFile} (SARIF).`);
+  }
   if (result.modelError !== void 0 && inActions) {
     log(`::warning::Model review failed and was skipped: ${result.modelError}`);
   }
@@ -1115,6 +1208,7 @@ if (require.main === module) {
 // Annotate the CommonJS export names for ESM import in node:
 0 && (module.exports = {
   USAGE,
+  VERSION,
   describeRules,
   excludeFiles,
   parseGlobList,

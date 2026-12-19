@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode and a `--check-rules` validator all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator and SARIF output for code scanning all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -101,7 +101,7 @@ line 31: Money is never a float  [model only; confidence 1.00; src/billing/**]
 
 An invalid regular expression, a bad confidence, a duplicate name, a missing file or a file with no rules prints the error (with the line number) and exits with status 1.
 
-Other options: `--exclude 'docs/**,*.lock'` to skip files, `--json` for machine-readable output, `--fail-on-findings` for a non-zero exit status, `--help` for the full list.
+Other options: `--exclude 'docs/**,*.lock'` to skip files, `--json` for machine-readable output, `--sarif review.sarif` to also write a SARIF file (see [SARIF output](#sarif-output-for-code-scanning)), `--fail-on-findings` for a non-zero exit status, `--help` for the full list.
 
 ## Writing rules
 
@@ -147,6 +147,7 @@ The marker works with any comment style (`#`, `//`, `/* ... */`, `<!-- ... -->`)
 | `github-token` | `${{ github.token }}` | Used to read the diff and post the review. |
 | `dry-run` | `false` | Log findings and post nothing. |
 | `fail-on-findings` | `false` | Fail the step when any finding meets the threshold. |
+| `sarif-file` | | Also write the reported findings to this SARIF 2.1.0 file (relative to the workspace). See [SARIF output](#sarif-output-for-code-scanning). |
 | `diff-file` | | Review a diff file from the workspace instead of the pull request. Nothing is posted. |
 | `model-endpoint` | | Optional URL of a model endpoint. Empty means no model is called. |
 | `model-api-key` | | Bearer token for the endpoint. |
@@ -173,6 +174,39 @@ By default the rules file is read from the workspace, which on a `pull_request` 
 - If the base commit has no such file, the run fails. A pull request that adds the rules file for the first time is reviewed only after the file is on the base branch.
 - Changes to the rules in the pull request itself take effect for later pull requests, once merged.
 - With `diff-file` there is no pull request, so the rules are read from the workspace and a log line says so.
+
+## SARIF output for code scanning
+
+Set `sarif-file` (or `--sarif <file>` on the command line) to also write the findings at or above the threshold as a SARIF 2.1.0 file. It can be uploaded to GitHub code scanning, which then shows the findings in the Security tab and on the pull request:
+
+```yaml
+name: Review
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: write
+  security-events: write   # needed by upload-sarif
+
+jobs:
+  review:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: narayana006/ai-pr-reviewer-action@main
+        with:
+          sarif-file: ai-review.sarif
+      - uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: ai-review.sarif
+```
+
+- Every rule in `.ai-review.md` becomes a SARIF rule. Its id is the rule name in lower case with other characters turned into dashes (`No console.log in application code` becomes `no-console-log-in-application-code`); `-2`, `-3` are added if two names give the same id.
+- The level follows the confidence: 0.9 and above is `error`, 0.6 and above is `warning`, anything lower is `note`. The confidence and the source (`rule` or `model`) are kept in each result's `properties`.
+- Multi-line model findings keep their range (`startLine` and `endLine`). A suggested fix is added to the message text; it is not written as a SARIF `fix` object.
+- The file is written whenever `sarif-file` is set, with or without posting comments, so it also works in `dry-run` and with `diff-file`.
+- The file has been checked against the format by tests only; uploading it to code scanning has not been tried yet. Code scanning is available on public repositories and on private ones with GitHub Advanced Security.
 
 ## Optional model reviewer
 
@@ -218,6 +252,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] `--check-rules` command to validate a rules file and list what it contains
 - [x] Inline `ai-review-ignore` markers to skip a finding on one line (all rules or named rules)
 - [x] Global `exclude` input to skip generated or vendored files for all rules and the model
+- [x] SARIF 2.1.0 output (`sarif-file` input, `--sarif` option) for upload to code scanning
 
 ## Limitations
 
