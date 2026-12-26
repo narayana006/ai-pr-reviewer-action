@@ -39,6 +39,11 @@ inputs:
       Also write the findings at or above the threshold to this SARIF 2.1.0 file (relative to the
       workspace), for upload to code scanning. Empty (the default) writes nothing.
     default: ""
+  annotations:
+    description: >-
+      When "true", also print each finding as a workflow-command annotation, so it shows on the
+      pull request's "Files changed" tab. Needs no write permission, so it works for forks too.
+    default: "false"
   diff-file:
     description: Review this unified diff file instead of the pull request. Nothing is posted when set.
     default: ""

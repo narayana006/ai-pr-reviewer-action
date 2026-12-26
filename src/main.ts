@@ -17,6 +17,7 @@ import { createRestClient, GitHubApiError, type GitHubClient } from "./github";
 import { createHttpReviewer, type ModelReviewer } from "./model";
 import { findingLocation, formatReport, postReview, reviewDiff, type ReviewResult } from "./review";
 import { globToRegExp, parseRules, type Rule } from "./rules";
+import { toAnnotations } from "./annotations";
 import { toSarif } from "./sarif";
 
 /** Reported as the tool version in SARIF output. */
@@ -35,6 +36,8 @@ export interface Settings {
   json: boolean;
   /** Write findings at or above the threshold to this SARIF file (empty: off). */
   sarifFile: string;
+  /** Print findings as GitHub workflow-command annotations (::warning file=...::). */
+  annotations: boolean;
   /** CLI only: validate and list the rules file, then exit. */
   checkRules: boolean;
   githubToken: string;
@@ -83,6 +86,7 @@ export function settingsFromInputs(env: Env): Settings {
     failOnFindings: isTrue(input("fail-on-findings", "false")),
     json: false,
     sarifFile: input("sarif-file"),
+    annotations: isTrue(input("annotations", "false")),
     checkRules: false,
     githubToken: input("github-token"),
     modelEndpoint: input("model-endpoint"),
@@ -108,6 +112,8 @@ Options:
   --threshold <0..1>        minimum confidence to report (default: 0.8)
   --json                    print findings as JSON
   --sarif <file>            also write the findings to a SARIF 2.1.0 file
+  --annotations             also print GitHub workflow-command annotations
+                            (::error/::warning/::notice file=...,line=...::)
   --fail-on-findings        exit with status 1 when there are findings
   --model-endpoint <url>    also ask a model at this HTTP endpoint
   --model-name <name>       model name sent in the request
@@ -129,6 +135,7 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     failOnFindings: false,
     json: false,
     sarifFile: "",
+    annotations: false,
     checkRules: false,
     githubToken: "",
     modelEndpoint: "",
@@ -150,6 +157,7 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     else if (arg === "--check-rules") settings.checkRules = true;
     else if (arg === "--json") settings.json = true;
     else if (arg === "--sarif") settings.sarifFile = value();
+    else if (arg === "--annotations") settings.annotations = true;
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
     else if (arg === "--model-endpoint") settings.modelEndpoint = value();
     else if (arg === "--model-name") settings.modelName = value();
@@ -159,6 +167,9 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
     else throw new Error(`unknown option ${arg}`);
   }
   if (settings.diffFile === "" && !settings.checkRules) throw new Error("--diff is required");
+  if (settings.annotations && settings.json) {
+    throw new Error("--annotations cannot be combined with --json (both write to standard output)");
+  }
   return settings;
 }
 
@@ -325,6 +336,9 @@ export async function run(deps: RunDeps): Promise<number> {
     writeFileSync(sarifPath, JSON.stringify(sarif, null, 2) + "\n");
     // Keep standard output pure JSON when --json is on.
     if (!settings.json) log(`Wrote ${result.findings.length} finding(s) to ${settings.sarifFile} (SARIF).`);
+  }
+  if (settings.annotations) {
+    for (const line of toAnnotations(result.findings)) log(line);
   }
   if (result.modelError !== undefined && inActions) {
     log(`::warning::Model review failed and was skipped: ${result.modelError}`);

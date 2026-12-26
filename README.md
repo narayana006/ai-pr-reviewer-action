@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator and SARIF output for code scanning all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -101,7 +101,7 @@ line 31: Money is never a float  [model only; confidence 1.00; src/billing/**]
 
 An invalid regular expression, a bad confidence, a duplicate name, a missing file or a file with no rules prints the error (with the line number) and exits with status 1.
 
-Other options: `--exclude 'docs/**,*.lock'` to skip files, `--json` for machine-readable output, `--sarif review.sarif` to also write a SARIF file (see [SARIF output](#sarif-output-for-code-scanning)), `--fail-on-findings` for a non-zero exit status, `--help` for the full list.
+Other options: `--exclude 'docs/**,*.lock'` to skip files, `--json` for machine-readable output, `--sarif review.sarif` to also write a SARIF file (see [SARIF output](#sarif-output-for-code-scanning)), `--annotations` to also print GitHub annotation commands (see [Annotations](#annotations-on-the-files-changed-tab)), `--fail-on-findings` for a non-zero exit status, `--help` for the full list.
 
 ## Writing rules
 
@@ -148,6 +148,7 @@ The marker works with any comment style (`#`, `//`, `/* ... */`, `<!-- ... -->`)
 | `dry-run` | `false` | Log findings and post nothing. |
 | `fail-on-findings` | `false` | Fail the step when any finding meets the threshold. |
 | `sarif-file` | | Also write the reported findings to this SARIF 2.1.0 file (relative to the workspace). See [SARIF output](#sarif-output-for-code-scanning). |
+| `annotations` | `false` | Also print each reported finding as a workflow-command annotation. See [Annotations](#annotations-on-the-files-changed-tab). |
 | `diff-file` | | Review a diff file from the workspace instead of the pull request. Nothing is posted. |
 | `model-endpoint` | | Optional URL of a model endpoint. Empty means no model is called. |
 | `model-api-key` | | Bearer token for the endpoint. |
@@ -208,6 +209,30 @@ jobs:
 - The file is written whenever `sarif-file` is set, with or without posting comments, so it also works in `dry-run` and with `diff-file`.
 - The file has been checked against the format by tests only; uploading it to code scanning has not been tried yet. Code scanning is available on public repositories and on private ones with GitHub Advanced Security.
 
+## Annotations on the "Files changed" tab
+
+Set `annotations: "true"` (or `--annotations` on the command line) to also print every finding at or above the threshold as a GitHub workflow command. When the action runs in GitHub Actions, the runner turns these lines into annotations on the pull request's "Files changed" tab and on the run's summary page. They need no API call and no write permission, so they also work on pull requests from forks, where review comments cannot be posted.
+
+```yaml
+      - uses: narayana006/ai-pr-reviewer-action@main
+        with:
+          annotations: "true"
+```
+
+From the sample diff, `node dist/index.js --diff examples/sample.diff --rules examples/.ai-review.md --annotations` adds lines like these after the normal report:
+
+```text
+::error file=src/billing/invoice.ts,line=18,title=No console.log in application code (confidence 0.95)::Use the shared logger instead of console.log so output can be filtered by level.
+::warning file=src/billing/invoice.ts,line=22,title=No hard-coded credentials (confidence 0.85)::Credentials belong in the secret store, never in source files.
+```
+
+- The level uses the same bands as SARIF: confidence 0.9 and above is `error`, 0.6 and above is `warning`, lower is `notice`.
+- Multi-line model findings set `line` and `endLine`. A suggested fix is appended to the message text.
+- Newlines, `%`, and in the file and title also `:` and `,`, are escaped as GitHub's workflow-command format requires.
+- GitHub itself shows at most 10 annotations of each level per step and 50 per job; any beyond that are still in the log.
+- `--annotations` cannot be combined with `--json`, because both write to standard output.
+- The command format is covered by tests; how the annotations look on a live pull request has not been checked yet.
+
 ## Optional model reviewer
 
 The model reviewer is off by default. To turn it on, point the action at any HTTP endpoint that accepts an OpenAI-compatible chat completions request, and keep the key in a repository secret:
@@ -253,6 +278,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] Inline `ai-review-ignore` markers to skip a finding on one line (all rules or named rules)
 - [x] Global `exclude` input to skip generated or vendored files for all rules and the model
 - [x] SARIF 2.1.0 output (`sarif-file` input, `--sarif` option) for upload to code scanning
+- [x] Workflow-command annotations on the "Files changed" tab (`annotations` input, `--annotations` option), which also work for forks
 
 ## Limitations
 
@@ -261,7 +287,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - The model path has been exercised only with fakes. Reply quality, token limits and cost with a real service are untested. Each request carries at most about 60,000 characters of diff and one run makes at most `model-max-requests` requests (default 4); files that do not fit, including any single file larger than one request, are skipped and listed in the log.
 - Diff content is untrusted input to the model. Findings are validated against your rules and the diff, but a model can still be wrong or be steered by text in the diff.
 - GitHub refuses to return very large pull request diffs (roughly more than 300 files); the action fails with GitHub's error in that case.
-- Pull requests from forks get a read-only token, so comments cannot be posted; the action logs a warning and still reports findings in the log and job summary.
+- Pull requests from forks get a read-only token, so comments cannot be posted; the action logs a warning and still reports findings in the log and job summary, and as annotations when `annotations` is on.
 - On `pull_request` events the rules file comes from the pull request's own checkout unless `rules-from-base` is on, so by default a pull request can change the rules it is reviewed against. Reading from the base commit has been tested against a fake GitHub client only.
 
 ## Development

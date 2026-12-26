@@ -917,6 +917,36 @@ function toSarif(options) {
   };
 }
 
+// src/annotations.ts
+function annotationLevel(confidence) {
+  const level = sarifLevel(confidence);
+  return level === "note" ? "notice" : level;
+}
+function escapeData(text) {
+  return text.replace(/%/g, "%25").replace(/\r/g, "%0D").replace(/\n/g, "%0A");
+}
+function escapeProperty(text) {
+  return escapeData(text).replace(/:/g, "%3A").replace(/,/g, "%2C");
+}
+function toAnnotation(finding) {
+  const start = finding.startLine ?? finding.line;
+  const props = [
+    `file=${escapeProperty(finding.path)}`,
+    `line=${start}`,
+    ...finding.startLine !== void 0 ? [`endLine=${finding.line}`] : [],
+    `title=${escapeProperty(`${finding.rule} (confidence ${finding.confidence.toFixed(2)})`)}`
+  ];
+  let text = finding.message;
+  if (finding.suggestion !== void 0) text += `
+
+Suggested fix:
+${finding.suggestion}`;
+  return `::${annotationLevel(finding.confidence)} ${props.join(",")}::${escapeData(text)}`;
+}
+function toAnnotations(findings) {
+  return findings.map(toAnnotation);
+}
+
 // src/main.ts
 var VERSION = "0.1.0";
 function parseGlobList(text) {
@@ -948,6 +978,7 @@ function settingsFromInputs(env) {
     failOnFindings: isTrue(input("fail-on-findings", "false")),
     json: false,
     sarifFile: input("sarif-file"),
+    annotations: isTrue(input("annotations", "false")),
     checkRules: false,
     githubToken: input("github-token"),
     modelEndpoint: input("model-endpoint"),
@@ -972,6 +1003,8 @@ Options:
   --threshold <0..1>        minimum confidence to report (default: 0.8)
   --json                    print findings as JSON
   --sarif <file>            also write the findings to a SARIF 2.1.0 file
+  --annotations             also print GitHub workflow-command annotations
+                            (::error/::warning/::notice file=...,line=...::)
   --fail-on-findings        exit with status 1 when there are findings
   --model-endpoint <url>    also ask a model at this HTTP endpoint
   --model-name <name>       model name sent in the request
@@ -992,6 +1025,7 @@ function settingsFromArgs(argv, env) {
     failOnFindings: false,
     json: false,
     sarifFile: "",
+    annotations: false,
     checkRules: false,
     githubToken: "",
     modelEndpoint: "",
@@ -1013,6 +1047,7 @@ function settingsFromArgs(argv, env) {
     else if (arg === "--check-rules") settings.checkRules = true;
     else if (arg === "--json") settings.json = true;
     else if (arg === "--sarif") settings.sarifFile = value();
+    else if (arg === "--annotations") settings.annotations = true;
     else if (arg === "--fail-on-findings") settings.failOnFindings = true;
     else if (arg === "--model-endpoint") settings.modelEndpoint = value();
     else if (arg === "--model-name") settings.modelName = value();
@@ -1021,6 +1056,9 @@ function settingsFromArgs(argv, env) {
     } else throw new Error(`unknown option ${arg}`);
   }
   if (settings.diffFile === "" && !settings.checkRules) throw new Error("--diff is required");
+  if (settings.annotations && settings.json) {
+    throw new Error("--annotations cannot be combined with --json (both write to standard output)");
+  }
   return settings;
 }
 function describeRules(rules) {
@@ -1144,6 +1182,9 @@ async function run(deps) {
     const sarif = toSarif({ rules, findings: result.findings, version: VERSION });
     (0, import_node_fs.writeFileSync)(sarifPath, JSON.stringify(sarif, null, 2) + "\n");
     if (!settings.json) log(`Wrote ${result.findings.length} finding(s) to ${settings.sarifFile} (SARIF).`);
+  }
+  if (settings.annotations) {
+    for (const line of toAnnotations(result.findings)) log(line);
   }
   if (result.modelError !== void 0 && inActions) {
     log(`::warning::Model review failed and was skipped: ${result.modelError}`);
