@@ -496,48 +496,121 @@ function validateEndpoint(endpoint) {
   }
   return url;
 }
+function isReviewable(file) {
+  return !file.binary && file.status !== "deleted" && file.hunks.length > 0;
+}
+function renderLine(line) {
+  if (line.kind === "del") return `      - ${line.content}
+`;
+  const marker = line.kind === "add" ? "+" : " ";
+  return `${String(line.newLine).padStart(5)} ${marker} ${line.content}
+`;
+}
+var hunkHeader = (first, last) => `@@ new lines ${first}-${last} @@
+`;
+function renderHunk(hunk) {
+  const last = hunk.newStart + Math.max(hunk.newLines - 1, 0);
+  return hunkHeader(hunk.newStart, last) + hunk.lines.map(renderLine).join("");
+}
 function renderFileForModel(file) {
-  if (file.binary || file.status === "deleted" || file.hunks.length === 0) return null;
-  let block = `### ${file.path}
+  return `### ${file.path}
+${file.hunks.map(renderHunk).join("")}
 `;
+}
+function splitHunk(hunk, room) {
+  const pieces = [];
+  let incomplete = false;
+  let body = "";
+  let lines = [];
+  const budget = room - hunkHeader(hunk.newStart + hunk.newLines, hunk.newStart + hunk.newLines).length;
+  const flush = () => {
+    const numbers = lines.flatMap((l) => l.newLine === void 0 ? [] : [l.newLine]);
+    if (numbers.length > 0) {
+      pieces.push({
+        text: hunkHeader(numbers[0], numbers[numbers.length - 1]) + body,
+        hasAdded: lines.some((l) => l.kind === "add")
+      });
+    }
+    body = "";
+    lines = [];
+  };
+  for (const line of hunk.lines) {
+    const text = renderLine(line);
+    if (body.length + text.length > budget) flush();
+    if (text.length > budget) {
+      if (line.kind === "add") incomplete = true;
+      continue;
+    }
+    body += text;
+    lines.push(line);
+  }
+  flush();
+  return { pieces, incomplete };
+}
+function splitFileForModel(file, maxChars) {
+  const head = `### ${file.path}
+(one part of a larger diff of this file)
+`;
+  const room = maxChars - head.length - 1;
+  const blocks = [];
+  let incomplete = false;
+  let body = "";
+  let hasAdded = false;
+  const flush = () => {
+    if (hasAdded) blocks.push(`${head}${body}
+`);
+    body = "";
+    hasAdded = false;
+  };
   for (const hunk of file.hunks) {
-    block += `@@ new lines ${hunk.newStart}-${hunk.newStart + Math.max(hunk.newLines - 1, 0)} @@
-`;
-    for (const line of hunk.lines) {
-      if (line.kind === "del") block += `      - ${line.content}
-`;
-      else {
-        const marker = line.kind === "add" ? "+" : " ";
-        block += `${String(line.newLine).padStart(5)} ${marker} ${line.content}
-`;
-      }
+    const whole = renderHunk(hunk);
+    let pieces = [{ text: whole, hasAdded: hunk.lines.some((l) => l.kind === "add") }];
+    if (whole.length > room) {
+      const split = splitHunk(hunk, room);
+      pieces = split.pieces;
+      incomplete ||= split.incomplete;
+    }
+    for (const piece of pieces) {
+      if (body.length + piece.text.length > room) flush();
+      body += piece.text;
+      hasAdded ||= piece.hasAdded;
     }
   }
-  return `${block}
-`;
+  flush();
+  return { blocks, incomplete };
 }
 function splitDiffForModel(files, maxChars, maxBatches) {
   const batches = [];
-  const omittedFiles = [];
   let current = "";
-  for (const file of files) {
-    const block = renderFileForModel(file);
-    if (block === null) continue;
-    if (block.length > maxChars) {
-      omittedFiles.push(file.path);
-      continue;
-    }
+  const pack = (block) => {
     if (current.length + block.length <= maxChars) {
       current += block;
     } else if (batches.length + 1 < maxBatches) {
       batches.push(current);
       current = block;
     } else {
-      omittedFiles.push(file.path);
+      return false;
     }
+    return true;
+  };
+  const omitted = /* @__PURE__ */ new Set();
+  const partial = /* @__PURE__ */ new Set();
+  const oversized = [];
+  for (const file of files.filter(isReviewable)) {
+    const block = renderFileForModel(file);
+    if (block.length > maxChars) oversized.push(file);
+    else if (!pack(block)) omitted.add(file);
+  }
+  for (const file of oversized) {
+    const { blocks, incomplete } = splitFileForModel(file, maxChars);
+    if (blocks.length === 0 && !incomplete) continue;
+    const sent = blocks.filter(pack).length;
+    if (sent === 0) omitted.add(file);
+    else if (incomplete || sent < blocks.length) partial.add(file);
   }
   if (current !== "") batches.push(current);
-  return { batches, omittedFiles };
+  const pathsOf = (set) => files.filter((f) => set.has(f)).map((f) => f.path);
+  return { batches, omittedFiles: pathsOf(omitted), partialFiles: pathsOf(partial) };
 }
 function renderRules(rules) {
   return rules.map((rule, i) => {
@@ -648,7 +721,11 @@ ${text}` }
   return {
     async review(request) {
       const rules = request.rules.filter((r) => r.description || r.message);
-      const { batches, omittedFiles } = splitDiffForModel(request.files, maxDiffChars, maxRequests);
+      const { batches, omittedFiles, partialFiles } = splitDiffForModel(
+        request.files,
+        maxDiffChars,
+        maxRequests
+      );
       if (rules.length === 0 || batches.length === 0) return [];
       const findings = [];
       const errors = [];
@@ -670,6 +747,11 @@ ${text}` }
       if (omittedFiles.length > 0) {
         console.log(
           `Model review skipped ${omittedFiles.length} file(s) that did not fit in ${maxRequests} request(s): ${omittedFiles.join(", ")}`
+        );
+      }
+      if (partialFiles.length > 0) {
+        console.log(
+          `Model review covered only part of ${partialFiles.length} large file(s): ${partialFiles.join(", ")}`
         );
       }
       return findings;

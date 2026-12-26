@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs (and single large files) across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -255,7 +255,14 @@ What happens when it is on:
 
 ### Large diffs
 
-Each model request carries at most about 60,000 characters of diff. A larger diff is split by file into several requests, sent one after another, each with the full rule list; their findings are merged. A file is never cut in half, so a single file larger than one request is skipped. `model-max-requests` (default 4, `--model-max-requests` on the command line) caps how many requests one run makes; files that still do not fit are skipped. Skipped files are listed in the log. If one request fails, only its files lose model review and a log line says so; the review fails (and falls back to the deterministic findings) only when every request fails. More requests mean more cost with your model service.
+Each model request carries at most about 60,000 characters of diff. A larger diff is split into several requests, sent one after another, each with the full rule list; their findings are merged.
+
+- Files that fit in one request are packed first and never cut.
+- A single file larger than one request is then split over the requests that are left, between hunks where possible. Only a hunk that is too large by itself (a big new file, for example) is cut between lines. The model sees each part separately, so it can miss a problem that is only visible across two parts.
+- Parts that contain no added lines are not sent, because no finding could be reported there.
+- `model-max-requests` (default 4, `--model-max-requests` on the command line) caps how many requests one run makes. Files that do not fit are listed in the log, separately for files skipped completely and files covered only in part. A single line longer than a whole request (minified code) is never sent.
+
+If one request fails, only its part of the diff loses model review and a log line says so; the review fails (and falls back to the deterministic findings) only when every request fails. More requests mean more cost with your model service.
 
 ### Multi-line findings
 
@@ -273,6 +280,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] Multi-line findings and suggestions (from the model reviewer; pattern rules stay single-line)
 - [x] `unless` setting to exempt lines from a pattern rule
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
+- [x] Splitting a single file that is larger than one model request, between hunks or, if needed, between lines
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
 - [x] `--check-rules` command to validate a rules file and list what it contains
 - [x] Inline `ai-review-ignore` markers to skip a finding on one line (all rules or named rules)
@@ -284,7 +292,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 
 - Plain-English rules without a `pattern` do nothing unless a model endpoint is configured.
 - Patterns are matched one added line at a time. They cannot see context, removed lines or constructs that span lines. Only the model reviewer can report a finding that spans several lines.
-- The model path has been exercised only with fakes. Reply quality, token limits and cost with a real service are untested. Each request carries at most about 60,000 characters of diff and one run makes at most `model-max-requests` requests (default 4); files that do not fit, including any single file larger than one request, are skipped and listed in the log.
+- The model path has been exercised only with fakes. Reply quality, token limits and cost with a real service are untested. Each request carries at most about 60,000 characters of diff and one run makes at most `model-max-requests` requests (default 4); whatever does not fit is not reviewed by the model, and the affected files are listed in the log.
 - Diff content is untrusted input to the model. Findings are validated against your rules and the diff, but a model can still be wrong or be steered by text in the diff.
 - GitHub refuses to return very large pull request diffs (roughly more than 300 files); the action fails with GitHub's error in that case.
 - Pull requests from forks get a read-only token, so comments cannot be posted; the action logs a warning and still reports findings in the log and job summary, and as annotations when `annotations` is on.

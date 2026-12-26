@@ -9,7 +9,7 @@
  */
 
 import type { Finding } from "./checks";
-import { addedLineIndex, isCommentableRange, type FileDiff } from "./diff";
+import { addedLineIndex, isCommentableRange, type DiffLine, type FileDiff, type Hunk } from "./diff";
 import { ruleApplies, type Rule } from "./rules";
 
 export interface ReviewRequest {
@@ -76,64 +76,165 @@ export function validateEndpoint(endpoint: string): URL {
   return url;
 }
 
-function renderFileForModel(file: FileDiff): string | null {
-  if (file.binary || file.status === "deleted" || file.hunks.length === 0) return null;
-  let block = `### ${file.path}\n`;
+function isReviewable(file: FileDiff): boolean {
+  return !file.binary && file.status !== "deleted" && file.hunks.length > 0;
+}
+
+function renderLine(line: DiffLine): string {
+  if (line.kind === "del") return `      - ${line.content}\n`;
+  const marker = line.kind === "add" ? "+" : " ";
+  return `${String(line.newLine).padStart(5)} ${marker} ${line.content}\n`;
+}
+
+const hunkHeader = (first: number, last: number) => `@@ new lines ${first}-${last} @@\n`;
+
+function renderHunk(hunk: Hunk): string {
+  const last = hunk.newStart + Math.max(hunk.newLines - 1, 0);
+  return hunkHeader(hunk.newStart, last) + hunk.lines.map(renderLine).join("");
+}
+
+function renderFileForModel(file: FileDiff): string {
+  return `### ${file.path}\n${file.hunks.map(renderHunk).join("")}\n`;
+}
+
+/**
+ * Cuts one hunk between lines into rendered pieces of at most `room`
+ * characters. A line that is too long for a piece of its own is left out.
+ */
+function splitHunk(hunk: Hunk, room: number): { pieces: RenderedPiece[]; incomplete: boolean } {
+  const pieces: RenderedPiece[] = [];
+  let incomplete = false;
+  let body = "";
+  let lines: DiffLine[] = [];
+  // No piece of this hunk can have a longer header than this one.
+  const budget = room - hunkHeader(hunk.newStart + hunk.newLines, hunk.newStart + hunk.newLines).length;
+
+  const flush = () => {
+    const numbers = lines.flatMap((l) => (l.newLine === undefined ? [] : [l.newLine]));
+    if (numbers.length > 0) {
+      pieces.push({
+        text: hunkHeader(numbers[0]!, numbers[numbers.length - 1]!) + body,
+        hasAdded: lines.some((l) => l.kind === "add"),
+      });
+    }
+    body = "";
+    lines = [];
+  };
+
+  for (const line of hunk.lines) {
+    const text = renderLine(line);
+    if (body.length + text.length > budget) flush();
+    if (text.length > budget) {
+      if (line.kind === "add") incomplete = true;
+      continue;
+    }
+    body += text;
+    lines.push(line);
+  }
+  flush();
+  return { pieces, incomplete };
+}
+
+interface RenderedPiece {
+  text: string;
+  hasAdded: boolean;
+}
+
+/**
+ * Renders a file that is larger than one chunk as several blocks of at most
+ * `maxChars` characters. Cuts fall between hunks where possible; only a hunk
+ * that is too large by itself is cut between lines. Blocks without an added
+ * line are dropped, because no finding could be anchored in them.
+ */
+function splitFileForModel(file: FileDiff, maxChars: number): { blocks: string[]; incomplete: boolean } {
+  const head = `### ${file.path}\n(one part of a larger diff of this file)\n`;
+  const room = maxChars - head.length - 1;
+  const blocks: string[] = [];
+  let incomplete = false;
+  let body = "";
+  let hasAdded = false;
+
+  const flush = () => {
+    if (hasAdded) blocks.push(`${head}${body}\n`);
+    body = "";
+    hasAdded = false;
+  };
+
   for (const hunk of file.hunks) {
-    block += `@@ new lines ${hunk.newStart}-${hunk.newStart + Math.max(hunk.newLines - 1, 0)} @@\n`;
-    for (const line of hunk.lines) {
-      if (line.kind === "del") block += `      - ${line.content}\n`;
-      else {
-        const marker = line.kind === "add" ? "+" : " ";
-        block += `${String(line.newLine).padStart(5)} ${marker} ${line.content}\n`;
-      }
+    const whole = renderHunk(hunk);
+    let pieces: RenderedPiece[] = [{ text: whole, hasAdded: hunk.lines.some((l) => l.kind === "add") }];
+    if (whole.length > room) {
+      const split = splitHunk(hunk, room);
+      pieces = split.pieces;
+      incomplete ||= split.incomplete;
+    }
+    for (const piece of pieces) {
+      if (body.length + piece.text.length > room) flush();
+      body += piece.text;
+      hasAdded ||= piece.hasAdded;
     }
   }
-  return `${block}\n`;
+  flush();
+  return { blocks, incomplete };
+}
+
+export interface SplitDiff {
+  batches: string[];
+  /** Files of which nothing is sent. */
+  omittedFiles: string[];
+  /** Files of which some added lines are sent and some are not. */
+  partialFiles: string[];
 }
 
 /** Renders hunks with new-side line numbers, stopping at the size budget. */
 export function renderDiffForModel(
   files: FileDiff[],
   maxChars: number,
-): { text: string; omittedFiles: string[] } {
-  const { batches, omittedFiles } = splitDiffForModel(files, maxChars, 1);
-  return { text: batches[0] ?? "", omittedFiles };
+): { text: string; omittedFiles: string[]; partialFiles: string[] } {
+  const { batches, omittedFiles, partialFiles } = splitDiffForModel(files, maxChars, 1);
+  return { text: batches[0] ?? "", omittedFiles, partialFiles };
 }
 
 /**
- * Packs whole files into at most `maxBatches` chunks of at most `maxChars`
- * characters each, keeping the diff order. A file is never split, so every
- * finding can be checked against the hunks it came from. Files larger than
- * one chunk, and files that do not fit once every chunk is used, are listed
- * in `omittedFiles`.
+ * Packs the diff into at most `maxBatches` chunks of at most `maxChars`
+ * characters each. Files that fit in one chunk are packed first, whole and in
+ * diff order. Files larger than one chunk are then split over the requests
+ * that are left, so one huge file cannot crowd out the smaller ones.
  */
-export function splitDiffForModel(
-  files: FileDiff[],
-  maxChars: number,
-  maxBatches: number,
-): { batches: string[]; omittedFiles: string[] } {
+export function splitDiffForModel(files: FileDiff[], maxChars: number, maxBatches: number): SplitDiff {
   const batches: string[] = [];
-  const omittedFiles: string[] = [];
   let current = "";
-  for (const file of files) {
-    const block = renderFileForModel(file);
-    if (block === null) continue;
-    if (block.length > maxChars) {
-      omittedFiles.push(file.path);
-      continue;
-    }
+  const pack = (block: string): boolean => {
     if (current.length + block.length <= maxChars) {
       current += block;
     } else if (batches.length + 1 < maxBatches) {
       batches.push(current);
       current = block;
     } else {
-      omittedFiles.push(file.path);
+      return false;
     }
+    return true;
+  };
+
+  const omitted = new Set<FileDiff>();
+  const partial = new Set<FileDiff>();
+  const oversized: FileDiff[] = [];
+  for (const file of files.filter(isReviewable)) {
+    const block = renderFileForModel(file);
+    if (block.length > maxChars) oversized.push(file);
+    else if (!pack(block)) omitted.add(file);
+  }
+  for (const file of oversized) {
+    const { blocks, incomplete } = splitFileForModel(file, maxChars);
+    // A file whose blocks were all dropped adds nothing that could be reviewed.
+    if (blocks.length === 0 && !incomplete) continue;
+    const sent = blocks.filter(pack).length;
+    if (sent === 0) omitted.add(file);
+    else if (incomplete || sent < blocks.length) partial.add(file);
   }
   if (current !== "") batches.push(current);
-  return { batches, omittedFiles };
+  const pathsOf = (set: Set<FileDiff>) => files.filter((f) => set.has(f)).map((f) => f.path);
+  return { batches, omittedFiles: pathsOf(omitted), partialFiles: pathsOf(partial) };
 }
 
 function renderRules(rules: Rule[]): string {
@@ -264,11 +365,15 @@ export function createHttpReviewer(options: HttpReviewerOptions): ModelReviewer 
   return {
     async review(request) {
       const rules = request.rules.filter((r) => r.description || r.message);
-      const { batches, omittedFiles } = splitDiffForModel(request.files, maxDiffChars, maxRequests);
+      const { batches, omittedFiles, partialFiles } = splitDiffForModel(
+        request.files,
+        maxDiffChars,
+        maxRequests,
+      );
       if (rules.length === 0 || batches.length === 0) return [];
 
       // Requests are sent one after another to stay friendly to rate limits.
-      // A failed request loses only its own files; the review fails only when
+      // A failed request loses only its own part of the diff; the review fails only when
       // every request failed.
       const findings: Finding[] = [];
       const errors: string[] = [];
@@ -291,6 +396,11 @@ export function createHttpReviewer(options: HttpReviewerOptions): ModelReviewer 
         console.log(
           `Model review skipped ${omittedFiles.length} file(s) that did not fit in ` +
             `${maxRequests} request(s): ${omittedFiles.join(", ")}`,
+        );
+      }
+      if (partialFiles.length > 0) {
+        console.log(
+          `Model review covered only part of ${partialFiles.length} large file(s): ${partialFiles.join(", ")}`,
         );
       }
       return findings;
