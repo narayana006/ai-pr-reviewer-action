@@ -3,7 +3,7 @@
  * `requires-change` against the list of changed files.
  */
 
-import { addedLines, type FileDiff } from "./diff";
+import { addedBlocks, addedLines, type DiffLine, type FileDiff } from "./diff";
 import { matchesAny, ruleApplies, type Rule } from "./rules";
 
 export interface Finding {
@@ -51,6 +51,54 @@ function missingChangeFinding(rule: Rule, files: FileDiff[]): Finding | undefine
   return undefined;
 }
 
+/** The finding for a match on `lines` (one line, or a run of consecutive added lines). */
+function patternFinding(rule: Rule, path: string, lines: DiffLine[]): Finding | undefined {
+  const text = lines.map((l) => l.content).join("\n");
+  if (rule.unless?.test(text)) return undefined;
+  const first = lines[0]!.newLine!;
+  const last = lines[lines.length - 1]!.newLine!;
+  const finding: Finding = {
+    rule: rule.name,
+    path,
+    line: last,
+    message: commentText(rule, `Matches the rule "${rule.name}".`),
+    confidence: rule.confidence,
+    source: "rule",
+  };
+  if (first !== last) finding.startLine = first;
+  if (rule.replace !== undefined) {
+    const everyMatch = new RegExp(rule.pattern!.source, `${rule.pattern!.flags}g`);
+    const fixed = text.replace(everyMatch, rule.replace);
+    if (fixed !== text) finding.suggestion = fixed;
+  }
+  return finding;
+}
+
+/**
+ * Line ranges (indexes into `block`, both inclusive) covered by matches of a
+ * multiline pattern. Matches that share a line are merged into one range, so
+ * two findings of a rule never comment on, or rewrite, the same line.
+ */
+function matchedRanges(pattern: RegExp, block: DiffLine[]): [number, number][] {
+  const text = block.map((l) => l.content).join("\n");
+  const ranges: [number, number][] = [];
+  let line = 0;
+  let lineEnd = block[0]!.content.length; // offset of the newline that ends `line`
+  const lineAt = (offset: number) => {
+    while (offset > lineEnd) lineEnd += block[++line]!.content.length + 1;
+    return line;
+  };
+  for (const match of text.matchAll(new RegExp(pattern.source, `${pattern.flags}g`))) {
+    const start = lineAt(match.index);
+    // The last matched character; a trailing newline belongs to the line it ends.
+    const end = lineAt(match.index + Math.max(match[0].length, 1) - 1);
+    const previous = ranges[ranges.length - 1];
+    if (previous && start <= previous[1]) previous[1] = end;
+    else ranges.push([start, end]);
+  }
+  return ranges;
+}
+
 /**
  * `files` are reviewed. `changed` is every file in the diff, including ones
  * left out of the review, so an excluded file still satisfies `requires-change`.
@@ -71,25 +119,18 @@ export function runRuleChecks(files: FileDiff[], rules: Rule[], changed: FileDif
     const applicable = patternRules.filter((rule) => ruleApplies(rule, file.path));
     if (applicable.length === 0) continue;
 
-    for (const line of addedLines(file)) {
-      for (const rule of applicable) {
-        const pattern = rule.pattern!;
-        if (!pattern.test(line.content)) continue;
-        if (rule.unless?.test(line.content)) continue;
-        const finding: Finding = {
-          rule: rule.name,
-          path: file.path,
-          line: line.newLine!,
-          message: commentText(rule, `Matches the rule "${rule.name}".`),
-          confidence: rule.confidence,
-          source: "rule",
-        };
-        if (rule.replace !== undefined) {
-          const everyMatch = new RegExp(pattern.source, `${pattern.flags}g`);
-          const fixed = line.content.replace(everyMatch, rule.replace);
-          if (fixed !== line.content) finding.suggestion = fixed;
-        }
-        findings.push(finding);
+    for (const rule of applicable) {
+      const pattern = rule.pattern!;
+      const matches = rule.multiline
+        ? addedBlocks(file).flatMap((block) =>
+            matchedRanges(pattern, block).map(([start, end]) => block.slice(start, end + 1)),
+          )
+        : addedLines(file)
+            .filter((line) => pattern.test(line.content))
+            .map((line) => [line]);
+      for (const lines of matches) {
+        const finding = patternFinding(rule, file.path, lines);
+        if (finding) findings.push(finding);
       }
     }
   }

@@ -180,6 +180,7 @@ export function describeRules(rules: Rule[]): string[] {
     const scope = r.paths.length > 0 ? r.paths.join(", ") : "all files";
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
+      r.multiline ? "multiline" : "",
       r.unless ? "unless" : "",
       r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== undefined ? "suggests fix" : "",

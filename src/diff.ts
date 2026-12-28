@@ -211,6 +211,21 @@ export function addedLines(file: FileDiff): DiffLine[] {
   return file.hunks.flatMap((h) => h.lines.filter((l) => l.kind === "add"));
 }
 
+/** Added lines grouped into runs with no unchanged line in between. */
+export function addedBlocks(file: FileDiff): DiffLine[][] {
+  const blocks: DiffLine[][] = [];
+  for (const hunk of file.hunks) {
+    let current: DiffLine[] | null = null;
+    for (const line of hunk.lines) {
+      if (line.kind === "context") current = null;
+      if (line.kind !== "add") continue;
+      if (!current) blocks.push((current = []));
+      current.push(line);
+    }
+  }
+  return blocks;
+}
+
 /** Set of "path:line" keys for every added line in the diff. */
 export function addedLineIndex(files: FileDiff[]): Set<string> {
   const index = new Set<string>();

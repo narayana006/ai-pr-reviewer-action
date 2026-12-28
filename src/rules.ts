@@ -13,6 +13,8 @@
  *     Debug logging must go through the logger so it can be filtered.
  *
  * A rule with a `pattern` is checked deterministically against added lines.
+ * With `multiline: true` the pattern is matched against whole blocks of added
+ * lines, so it can span line breaks.
  * A rule with `requires-change` is reported only when no changed file matches
  * those globs; it does not need a pattern. A rule with neither is only used by
  * the optional model reviewer.
@@ -30,6 +32,8 @@ export interface Rule {
   pattern?: RegExp;
   /** Lines that also match this are not reported by the rule's `pattern`. */
   unless?: RegExp;
+  /** Match `pattern` against whole blocks of added lines instead of line by line. */
+  multiline?: boolean;
   /** Globs of companion files; the rule is satisfied when one of them changed too. */
   requiresChange?: string[];
   /** Replacement text for a suggested fix (supports $1 style groups). */
@@ -57,6 +61,7 @@ const KNOWN_KEYS = new Set([
   "unless",
   "requires-change",
   "ignore-case",
+  "multiline",
   "replace",
   "message",
   "confidence",
@@ -77,6 +82,8 @@ function stripCode(value: string): string {
   }
   return trimmed;
 }
+
+const isOn = (value: string | undefined) => /^(true|yes|on)$/i.test(value?.trim() ?? "");
 
 interface Draft {
   name: string;
@@ -112,12 +119,20 @@ function finish(draft: Draft): Rule {
   if (pattern) {
     const source = stripCode(pattern.value);
     if (source === "") throw new RuleError("pattern is empty", pattern.line);
-    const ignoreCase = /^(true|yes|on)$/i.test(get("ignore-case")?.value.trim() ?? "");
+    const multiline = isOn(get("multiline")?.value);
+    // With "m", ^ and $ keep meaning the start and end of a line.
+    const flags = (isOn(get("ignore-case")?.value) ? "i" : "") + (multiline ? "m" : "");
+    if (multiline) rule.multiline = true;
     try {
-      rule.pattern = new RegExp(source, ignoreCase ? "i" : "");
+      rule.pattern = new RegExp(source, flags);
     } catch (err) {
       throw new RuleError(`invalid pattern: ${(err as Error).message}`, pattern.line);
     }
+  }
+
+  const multiline = get("multiline");
+  if (multiline && !rule.pattern) {
+    throw new RuleError("multiline needs a pattern in the same rule", multiline.line);
   }
 
   const unless = get("unless");

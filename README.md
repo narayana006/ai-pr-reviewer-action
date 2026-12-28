@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks, `requires-change` rules for files that must change together, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges from the model reviewer), splitting large diffs (and single large files) across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks (line by line, or across lines with `multiline`), `requires-change` rules for files that must change together, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -112,6 +112,7 @@ Every `## ` heading starts a rule. Bullets of the form `- key: value` under the 
 | `paths` | Comma-separated globs the rule applies to. Default: every file. |
 | `exclude` | Comma-separated globs to skip. Wins over `paths`. |
 | `pattern` | JavaScript regular expression tested against each added line. Backticks around it are optional. |
+| `multiline` | `true` to match the pattern against whole blocks of added lines, so it can span line breaks. Needs `pattern`. See [Patterns that span lines](#patterns-that-span-lines). |
 | `unless` | Regular expression (same flags as `pattern`). A line that matches `pattern` but also matches `unless` is not reported, for example `pattern: TODO` with `unless: TODO\(#\d+\)`. Needs `pattern`. Applies to pattern checks only. |
 | `requires-change` | Comma-separated globs. The rule is reported only when no changed file matches any of them. See [Files that must change together](#files-that-must-change-together). |
 | `ignore-case` | `true` to match the pattern case-insensitively. |
@@ -124,6 +125,34 @@ Globs support `*`, `**` and `?`. A glob without a slash (`*.md`) matches in any 
 A rule with neither `pattern` nor `requires-change` is plain English only. It is skipped by the deterministic checks and used only by the model reviewer. Mistakes in the file (an invalid regular expression, a confidence outside 0 to 1, a duplicate rule name) fail the run with the line number.
 
 See [examples/.ai-review.md](examples/.ai-review.md) for a complete file.
+
+## Patterns that span lines
+
+By default a pattern sees one added line at a time. With `multiline: true` it is matched against each block of consecutive added lines joined by newlines, which covers constructs such as an empty `catch` block:
+
+```markdown
+## No empty catch blocks
+- paths: src/**
+- pattern: `catch\s*(\(\w+\))?\s*\{\s*\}`
+- multiline: true
+- confidence: 0.9
+
+Handle the error or log it; an empty catch hides failures.
+```
+
+For a diff that adds `} catch (err) {` on line 4 and `}` on line 5 this prints:
+
+```text
+src/load.ts:4-5  [No empty catch blocks]  confidence 0.90  (rule)
+    Handle the error or log it; an empty catch hides failures.
+1 finding at or above confidence 0.80
+```
+
+- The finding covers every line the match touches and is posted as one comment over that range.
+- Use `\s` or `\n` to cross a line break; `.` does not match one. `^` and `$` match at the start and end of each line.
+- Unchanged lines end a block, so a construct that is only partly new is not matched. Removed lines do not end a block.
+- `unless` is tested against all the lines of the range, and `replace` produces a suggestion that rewrites the whole range.
+- Matches of one rule that share a line are reported as one finding.
 
 ## Files that must change together
 
@@ -161,7 +190,7 @@ console.log(banner); // ai-review-ignore
 const token = "dev-only"; // ai-review-ignore: No hard-coded credentials, TODO comments need an issue reference
 ```
 
-The marker works with any comment style (`#`, `//`, `/* ... */`, `<!-- ... -->`). It applies to pattern findings and to model findings; a multi-line model finding is skipped if its first or last line is marked. Only lines added in the pull request are looked at. Skipped findings are counted in the report (`3 skipped by ai-review-ignore`) and in the `--json` output, so they stay visible. Note that the author of a pull request can add the marker, so it is a convenience for known exceptions, not a security control.
+The marker works with any comment style (`#`, `//`, `/* ... */`, `<!-- ... -->`). It applies to pattern findings and to model findings; a multi-line finding is skipped if its first or last line is marked. Only lines added in the pull request are looked at. Skipped findings are counted in the report (`3 skipped by ai-review-ignore`) and in the `--json` output, so they stay visible. Note that the author of a pull request can add the marker, so it is a convenience for known exceptions, not a security control.
 
 ## Inputs and outputs
 
@@ -233,7 +262,7 @@ jobs:
 
 - Every rule in `.ai-review.md` becomes a SARIF rule. Its id is the rule name in lower case with other characters turned into dashes (`No console.log in application code` becomes `no-console-log-in-application-code`); `-2`, `-3` are added if two names give the same id.
 - The level follows the confidence: 0.9 and above is `error`, 0.6 and above is `warning`, anything lower is `note`. The confidence and the source (`rule` or `model`) are kept in each result's `properties`.
-- Multi-line model findings keep their range (`startLine` and `endLine`). A suggested fix is added to the message text; it is not written as a SARIF `fix` object.
+- Multi-line findings keep their range (`startLine` and `endLine`). A suggested fix is added to the message text; it is not written as a SARIF `fix` object.
 - The file is written whenever `sarif-file` is set, with or without posting comments, so it also works in `dry-run` and with `diff-file`.
 - The file has been checked against the format by tests only; uploading it to code scanning has not been tried yet. Code scanning is available on public repositories and on private ones with GitHub Advanced Security.
 
@@ -255,7 +284,7 @@ From the sample diff, `node dist/index.js --diff examples/sample.diff --rules ex
 ```
 
 - The level uses the same bands as SARIF: confidence 0.9 and above is `error`, 0.6 and above is `warning`, lower is `notice`.
-- Multi-line model findings set `line` and `endLine`. A suggested fix is appended to the message text.
+- Multi-line findings set `line` and `endLine`. A suggested fix is appended to the message text.
 - Newlines, `%`, and in the file and title also `:` and `,`, are escaped as GitHub's workflow-command format requires.
 - GitHub itself shows at most 10 annotations of each level per step and 50 per job; any beyond that are still in the log.
 - `--annotations` cannot be combined with `--json`, because both write to standard output.
@@ -294,7 +323,7 @@ If one request fails, only its part of the diff loses model review and a log lin
 
 ### Multi-line findings
 
-A model finding may cover several lines. It adds `"start_line"` (the first line) and sets `"line"` to the last line. Both lines must be in the same hunk of the diff, and the last one must be an added line. Such a finding is posted as one comment over the whole range, and its suggestion replaces every line in the range. The text report shows it as `path:16-17`. If the range is not valid (for example it spans two hunks), the finding is kept on its last line and the suggestion is dropped, because a fix written for several lines would break the file if applied to one. Pattern rules always report one line.
+A model finding may cover several lines. It adds `"start_line"` (the first line) and sets `"line"` to the last line. Both lines must be in the same hunk of the diff, and the last one must be an added line. Such a finding is posted as one comment over the whole range, and its suggestion replaces every line in the range. The text report shows it as `path:16-17`. If the range is not valid (for example it spans two hunks), the finding is kept on its last line and the suggestion is dropped, because a fix written for several lines would break the file if applied to one. Pattern rules report a range only with [`multiline`](#patterns-that-span-lines).
 
 ## Features
 
@@ -305,7 +334,8 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] Provider-agnostic model configuration (one HTTP endpoint, off by default)
 - [ ] Verified against a live pull request and a real model endpoint
 - [ ] Tagged `v1` release
-- [x] Multi-line findings and suggestions (from the model reviewer; pattern rules stay single-line)
+- [x] Multi-line findings and suggestions (from the model reviewer and from `multiline` pattern rules)
+- [x] `multiline` setting for patterns that span several added lines
 - [x] `unless` setting to exempt lines from a pattern rule
 - [x] `requires-change` setting to report a change that is missing its companion file (docs, lockfile, changelog)
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
@@ -320,7 +350,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 ## Limitations
 
 - Plain-English rules without a `pattern` or `requires-change` do nothing unless a model endpoint is configured.
-- Patterns are matched one added line at a time. They cannot see context, removed lines or constructs that span lines. Only the model reviewer can report a finding that spans several lines.
+- Patterns see added lines only: one at a time, or a block of consecutive added lines with `multiline`. They cannot see unchanged or removed lines.
 - The model path has been exercised only with fakes. Reply quality, token limits and cost with a real service are untested. Each request carries at most about 60,000 characters of diff and one run makes at most `model-max-requests` requests (default 4); whatever does not fit is not reviewed by the model, and the affected files are listed in the log.
 - Diff content is untrusted input to the model. Findings are validated against your rules and the diff, but a model can still be wrong or be steered by text in the diff.
 - GitHub refuses to return very large pull request diffs (roughly more than 300 files); the action fails with GitHub's error in that case.

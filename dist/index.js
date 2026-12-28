@@ -185,6 +185,19 @@ function parseDiff(text) {
 function addedLines(file) {
   return file.hunks.flatMap((h) => h.lines.filter((l) => l.kind === "add"));
 }
+function addedBlocks(file) {
+  const blocks = [];
+  for (const hunk of file.hunks) {
+    let current = null;
+    for (const line of hunk.lines) {
+      if (line.kind === "context") current = null;
+      if (line.kind !== "add") continue;
+      if (!current) blocks.push(current = []);
+      current.push(line);
+    }
+  }
+  return blocks;
+}
 function addedLineIndex(files) {
   const index = /* @__PURE__ */ new Set();
   for (const file of files) {
@@ -314,6 +327,7 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "unless",
   "requires-change",
   "ignore-case",
+  "multiline",
   "replace",
   "message",
   "confidence"
@@ -328,6 +342,7 @@ function stripCode(value) {
   }
   return trimmed;
 }
+var isOn = (value) => /^(true|yes|on)$/i.test(value?.trim() ?? "");
 function finish(draft) {
   const get = (key2) => draft.settings.get(key2);
   const rule = {
@@ -353,12 +368,18 @@ function finish(draft) {
   if (pattern) {
     const source = stripCode(pattern.value);
     if (source === "") throw new RuleError("pattern is empty", pattern.line);
-    const ignoreCase = /^(true|yes|on)$/i.test(get("ignore-case")?.value.trim() ?? "");
+    const multiline2 = isOn(get("multiline")?.value);
+    const flags = (isOn(get("ignore-case")?.value) ? "i" : "") + (multiline2 ? "m" : "");
+    if (multiline2) rule.multiline = true;
     try {
-      rule.pattern = new RegExp(source, ignoreCase ? "i" : "");
+      rule.pattern = new RegExp(source, flags);
     } catch (err) {
       throw new RuleError(`invalid pattern: ${err.message}`, pattern.line);
     }
+  }
+  const multiline = get("multiline");
+  if (multiline && !rule.pattern) {
+    throw new RuleError("multiline needs a pattern in the same rule", multiline.line);
   }
   const unless = get("unless");
   if (unless) {
@@ -795,6 +816,45 @@ function missingChangeFinding(rule, files) {
   }
   return void 0;
 }
+function patternFinding(rule, path, lines) {
+  const text = lines.map((l) => l.content).join("\n");
+  if (rule.unless?.test(text)) return void 0;
+  const first = lines[0].newLine;
+  const last = lines[lines.length - 1].newLine;
+  const finding = {
+    rule: rule.name,
+    path,
+    line: last,
+    message: commentText(rule, `Matches the rule "${rule.name}".`),
+    confidence: rule.confidence,
+    source: "rule"
+  };
+  if (first !== last) finding.startLine = first;
+  if (rule.replace !== void 0) {
+    const everyMatch = new RegExp(rule.pattern.source, `${rule.pattern.flags}g`);
+    const fixed = text.replace(everyMatch, rule.replace);
+    if (fixed !== text) finding.suggestion = fixed;
+  }
+  return finding;
+}
+function matchedRanges(pattern, block) {
+  const text = block.map((l) => l.content).join("\n");
+  const ranges = [];
+  let line = 0;
+  let lineEnd = block[0].content.length;
+  const lineAt = (offset) => {
+    while (offset > lineEnd) lineEnd += block[++line].content.length + 1;
+    return line;
+  };
+  for (const match of text.matchAll(new RegExp(pattern.source, `${pattern.flags}g`))) {
+    const start = lineAt(match.index);
+    const end = lineAt(match.index + Math.max(match[0].length, 1) - 1);
+    const previous = ranges[ranges.length - 1];
+    if (previous && start <= previous[1]) previous[1] = end;
+    else ranges.push([start, end]);
+  }
+  return ranges;
+}
 function runRuleChecks(files, rules, changed = files) {
   const findings = [];
   const active = rules.filter((rule) => companionMissing(rule, changed));
@@ -808,25 +868,14 @@ function runRuleChecks(files, rules, changed = files) {
     if (file.binary || file.status === "deleted") continue;
     const applicable = patternRules.filter((rule) => ruleApplies(rule, file.path));
     if (applicable.length === 0) continue;
-    for (const line of addedLines(file)) {
-      for (const rule of applicable) {
-        const pattern = rule.pattern;
-        if (!pattern.test(line.content)) continue;
-        if (rule.unless?.test(line.content)) continue;
-        const finding = {
-          rule: rule.name,
-          path: file.path,
-          line: line.newLine,
-          message: commentText(rule, `Matches the rule "${rule.name}".`),
-          confidence: rule.confidence,
-          source: "rule"
-        };
-        if (rule.replace !== void 0) {
-          const everyMatch = new RegExp(pattern.source, `${pattern.flags}g`);
-          const fixed = line.content.replace(everyMatch, rule.replace);
-          if (fixed !== line.content) finding.suggestion = fixed;
-        }
-        findings.push(finding);
+    for (const rule of applicable) {
+      const pattern = rule.pattern;
+      const matches = rule.multiline ? addedBlocks(file).flatMap(
+        (block) => matchedRanges(pattern, block).map(([start, end]) => block.slice(start, end + 1))
+      ) : addedLines(file).filter((line) => pattern.test(line.content)).map((line) => [line]);
+      for (const lines of matches) {
+        const finding = patternFinding(rule, file.path, lines);
+        if (finding) findings.push(finding);
       }
     }
   }
@@ -1191,6 +1240,7 @@ function describeRules(rules) {
     const scope = r.paths.length > 0 ? r.paths.join(", ") : "all files";
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
+      r.multiline ? "multiline" : "",
       r.unless ? "unless" : "",
       r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== void 0 ? "suggests fix" : ""
