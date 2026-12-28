@@ -13,7 +13,9 @@
  *     Debug logging must go through the logger so it can be filtered.
  *
  * A rule with a `pattern` is checked deterministically against added lines.
- * A rule without one is only used by the optional model reviewer.
+ * A rule with `requires-change` is reported only when no changed file matches
+ * those globs; it does not need a pattern. A rule with neither is only used by
+ * the optional model reviewer.
  */
 
 export interface Rule {
@@ -28,6 +30,8 @@ export interface Rule {
   pattern?: RegExp;
   /** Lines that also match this are not reported by the rule's `pattern`. */
   unless?: RegExp;
+  /** Globs of companion files; the rule is satisfied when one of them changed too. */
+  requiresChange?: string[];
   /** Replacement text for a suggested fix (supports $1 style groups). */
   replace?: string;
   /** Comment text; falls back to the description. */
@@ -51,6 +55,7 @@ const KNOWN_KEYS = new Set([
   "exclude",
   "pattern",
   "unless",
+  "requires-change",
   "ignore-case",
   "replace",
   "message",
@@ -127,6 +132,13 @@ function finish(draft: Draft): Rule {
     } catch (err) {
       throw new RuleError(`invalid unless pattern: ${(err as Error).message}`, unless.line);
     }
+  }
+
+  const requiresChange = get("requires-change");
+  if (requiresChange) {
+    const globs = splitList(requiresChange.value);
+    if (globs.length === 0) throw new RuleError("requires-change is empty", requiresChange.line);
+    rule.requiresChange = globs;
   }
 
   const replace = get("replace");
@@ -233,9 +245,19 @@ export function globToRegExp(glob: string): RegExp {
   return new RegExp(`^${out}$`);
 }
 
+/** True when the path matches at least one of the globs. */
+export function matchesAny(globs: string[], path: string): boolean {
+  return globs.some((g) => globToRegExp(g).test(path));
+}
+
 /** True when the rule's `paths` and `exclude` settings select this file. */
 export function ruleApplies(rule: Rule, path: string): boolean {
-  const matches = (globs: string[]) => globs.some((g) => globToRegExp(g).test(path));
-  if (rule.exclude.length > 0 && matches(rule.exclude)) return false;
-  return rule.paths.length === 0 || matches(rule.paths);
+  if (matchesAny(rule.exclude, path)) return false;
+  return rule.paths.length === 0 || matchesAny(rule.paths, path);
+}
+
+/** How a rule is checked: by its pattern, by the list of changed files, or only by the model. */
+export function ruleKind(rule: Rule): "pattern" | "requires-change" | "model" {
+  if (rule.pattern) return "pattern";
+  return rule.requiresChange ? "requires-change" : "model";
 }

@@ -1,7 +1,10 @@
-/** Deterministic rule checks: each rule's `pattern` against added lines. */
+/**
+ * Deterministic rule checks: each rule's `pattern` against added lines, and
+ * `requires-change` against the list of changed files.
+ */
 
 import { addedLines, type FileDiff } from "./diff";
-import { ruleApplies, type Rule } from "./rules";
+import { matchesAny, ruleApplies, type Rule } from "./rules";
 
 export interface Finding {
   rule: string;
@@ -18,9 +21,50 @@ export interface Finding {
   source: "rule" | "model";
 }
 
-export function runRuleChecks(files: FileDiff[], rules: Rule[]): Finding[] {
+/**
+ * True when the rule has no `requires-change`, or no changed file satisfies it.
+ * A deleted companion does not count: removing the docs is not updating them.
+ */
+function companionMissing(rule: Rule, changed: FileDiff[]): boolean {
+  const globs = rule.requiresChange;
+  if (globs === undefined) return true;
+  return !changed.some((file) => file.status !== "deleted" && matchesAny(globs, file.path));
+}
+
+const commentText = (rule: Rule, fallback: string) => rule.message ?? (rule.description || fallback);
+
+/** One finding on the first added line of the first file the rule applies to. */
+function missingChangeFinding(rule: Rule, files: FileDiff[]): Finding | undefined {
+  for (const file of files) {
+    if (file.binary || file.status === "deleted" || !ruleApplies(rule, file.path)) continue;
+    const first = addedLines(file)[0];
+    if (!first) continue;
+    return {
+      rule: rule.name,
+      path: file.path,
+      line: first.newLine!,
+      message: commentText(rule, `This change also needs a change to ${rule.requiresChange!.join(" or ")}.`),
+      confidence: rule.confidence,
+      source: "rule",
+    };
+  }
+  return undefined;
+}
+
+/**
+ * `files` are reviewed. `changed` is every file in the diff, including ones
+ * left out of the review, so an excluded file still satisfies `requires-change`.
+ */
+export function runRuleChecks(files: FileDiff[], rules: Rule[], changed: FileDiff[] = files): Finding[] {
   const findings: Finding[] = [];
-  const patternRules = rules.filter((rule) => rule.pattern !== undefined);
+  const active = rules.filter((rule) => companionMissing(rule, changed));
+  const patternRules = active.filter((rule) => rule.pattern !== undefined);
+
+  for (const rule of active) {
+    if (rule.pattern !== undefined || rule.requiresChange === undefined) continue;
+    const finding = missingChangeFinding(rule, files);
+    if (finding) findings.push(finding);
+  }
 
   for (const file of files) {
     if (file.binary || file.status === "deleted") continue;
@@ -36,7 +80,7 @@ export function runRuleChecks(files: FileDiff[], rules: Rule[]): Finding[] {
           rule: rule.name,
           path: file.path,
           line: line.newLine!,
-          message: rule.message ?? (rule.description || `Matches the rule "${rule.name}".`),
+          message: commentText(rule, `Matches the rule "${rule.name}".`),
           confidence: rule.confidence,
           source: "rule",
         };

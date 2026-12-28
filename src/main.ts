@@ -16,7 +16,7 @@ import { parseDiff, type FileDiff } from "./diff";
 import { createRestClient, GitHubApiError, type GitHubClient } from "./github";
 import { createHttpReviewer, type ModelReviewer } from "./model";
 import { findingLocation, formatReport, postReview, reviewDiff, type ReviewResult } from "./review";
-import { globToRegExp, parseRules, type Rule } from "./rules";
+import { globToRegExp, parseRules, ruleKind, type Rule } from "./rules";
 import { toAnnotations } from "./annotations";
 import { toSarif } from "./sarif";
 
@@ -176,11 +176,12 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
 /** One line per rule, for `--check-rules`. */
 export function describeRules(rules: Rule[]): string[] {
   return rules.map((r) => {
-    const kind = r.pattern ? "pattern" : "model only";
+    const kind = { pattern: "pattern", "requires-change": "changed files", model: "model only" }[ruleKind(r)];
     const scope = r.paths.length > 0 ? r.paths.join(", ") : "all files";
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
       r.unless ? "unless" : "",
+      r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== undefined ? "suggests fix" : "",
     ].filter((x) => x !== "");
     return `line ${r.line}: ${r.name}  [${kind}; confidence ${r.confidence.toFixed(2)}; ${scope}${
@@ -260,9 +261,14 @@ export async function run(deps: RunDeps): Promise<number> {
   if (settings.checkRules) {
     const path = resolve(env.GITHUB_WORKSPACE ?? process.cwd(), settings.rulesPath);
     const rules = loadRules(path);
-    const withPattern = rules.filter((r) => r.pattern).length;
+    const count = (kind: string) => rules.filter((r) => ruleKind(r) === kind).length;
+    const companions = count("requires-change");
     for (const line of describeRules(rules)) log(line);
-    log(`${rules.length} rule(s) OK: ${withPattern} with a pattern, ${rules.length - withPattern} model only.`);
+    log(
+      `${rules.length} rule(s) OK: ${count("pattern")} with a pattern, ` +
+        (companions > 0 ? `${companions} on changed files, ` : "") +
+        `${count("model")} model only.`,
+    );
     return 0;
   }
   if (settings.modelApiKey !== "" && inActions) log(`::add-mask::${settings.modelApiKey}`);
@@ -323,7 +329,7 @@ export async function run(deps: RunDeps): Promise<number> {
   if (files.length < allFiles.length) {
     log(`Skipped ${allFiles.length - files.length} file(s) matching exclude.`);
   }
-  const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });
+  const result = await reviewDiff({ files, changedFiles: allFiles, rules, threshold: settings.threshold, reviewer });
 
   if (settings.json) {
     log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length }, null, 2));

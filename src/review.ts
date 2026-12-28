@@ -20,6 +20,8 @@ export interface ReviewResult {
 
 export interface ReviewOptions {
   files: FileDiff[];
+  /** Every file in the diff, before `exclude`; used by `requires-change`. Default: `files`. */
+  changedFiles?: FileDiff[];
   rules: Rule[];
   threshold: number;
   reviewer?: ModelReviewer;
@@ -28,14 +30,17 @@ export interface ReviewOptions {
 const key = (f: Finding) => `${f.path}:${f.line}:${f.rule.toLowerCase()}`;
 
 export async function reviewDiff(options: ReviewOptions): Promise<ReviewResult> {
-  const all = runRuleChecks(options.files, options.rules);
+  const all = runRuleChecks(options.files, options.rules, options.changedFiles);
   let modelError: string | undefined;
 
-  if (options.reviewer) {
+  // Whether a companion file changed is a fact about the whole diff. The model
+  // sees the diff in parts, so those rules are left to the deterministic check.
+  const modelRules = options.rules.filter((rule) => rule.requiresChange === undefined);
+  if (options.reviewer && modelRules.length > 0) {
     try {
       const seen = new Set(all.map(key));
       const fromModel = await options.reviewer.review({
-        rules: options.rules,
+        rules: modelRules,
         files: options.files,
       });
       // A deterministic match for the same rule and line wins over the model's.

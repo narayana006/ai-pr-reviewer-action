@@ -312,6 +312,7 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "exclude",
   "pattern",
   "unless",
+  "requires-change",
   "ignore-case",
   "replace",
   "message",
@@ -371,6 +372,12 @@ function finish(draft) {
     } catch (err) {
       throw new RuleError(`invalid unless pattern: ${err.message}`, unless.line);
     }
+  }
+  const requiresChange = get("requires-change");
+  if (requiresChange) {
+    const globs = splitList(requiresChange.value);
+    if (globs.length === 0) throw new RuleError("requires-change is empty", requiresChange.line);
+    rule.requiresChange = globs;
   }
   const replace = get("replace");
   if (replace) {
@@ -464,10 +471,16 @@ function globToRegExp(glob) {
   }
   return new RegExp(`^${out}$`);
 }
+function matchesAny(globs, path) {
+  return globs.some((g) => globToRegExp(g).test(path));
+}
 function ruleApplies(rule, path) {
-  const matches = (globs) => globs.some((g) => globToRegExp(g).test(path));
-  if (rule.exclude.length > 0 && matches(rule.exclude)) return false;
-  return rule.paths.length === 0 || matches(rule.paths);
+  if (matchesAny(rule.exclude, path)) return false;
+  return rule.paths.length === 0 || matchesAny(rule.paths, path);
+}
+function ruleKind(rule) {
+  if (rule.pattern) return "pattern";
+  return rule.requiresChange ? "requires-change" : "model";
 }
 
 // src/model.ts
@@ -760,9 +773,37 @@ ${text}` }
 }
 
 // src/checks.ts
-function runRuleChecks(files, rules) {
+function companionMissing(rule, changed) {
+  const globs = rule.requiresChange;
+  if (globs === void 0) return true;
+  return !changed.some((file) => file.status !== "deleted" && matchesAny(globs, file.path));
+}
+var commentText = (rule, fallback) => rule.message ?? (rule.description || fallback);
+function missingChangeFinding(rule, files) {
+  for (const file of files) {
+    if (file.binary || file.status === "deleted" || !ruleApplies(rule, file.path)) continue;
+    const first = addedLines(file)[0];
+    if (!first) continue;
+    return {
+      rule: rule.name,
+      path: file.path,
+      line: first.newLine,
+      message: commentText(rule, `This change also needs a change to ${rule.requiresChange.join(" or ")}.`),
+      confidence: rule.confidence,
+      source: "rule"
+    };
+  }
+  return void 0;
+}
+function runRuleChecks(files, rules, changed = files) {
   const findings = [];
-  const patternRules = rules.filter((rule) => rule.pattern !== void 0);
+  const active = rules.filter((rule) => companionMissing(rule, changed));
+  const patternRules = active.filter((rule) => rule.pattern !== void 0);
+  for (const rule of active) {
+    if (rule.pattern !== void 0 || rule.requiresChange === void 0) continue;
+    const finding = missingChangeFinding(rule, files);
+    if (finding) findings.push(finding);
+  }
   for (const file of files) {
     if (file.binary || file.status === "deleted") continue;
     const applicable = patternRules.filter((rule) => ruleApplies(rule, file.path));
@@ -776,7 +817,7 @@ function runRuleChecks(files, rules) {
           rule: rule.name,
           path: file.path,
           line: line.newLine,
-          message: rule.message ?? (rule.description || `Matches the rule "${rule.name}".`),
+          message: commentText(rule, `Matches the rule "${rule.name}".`),
           confidence: rule.confidence,
           source: "rule"
         };
@@ -825,13 +866,14 @@ function applyIgnores(findings, files) {
 // src/review.ts
 var key = (f) => `${f.path}:${f.line}:${f.rule.toLowerCase()}`;
 async function reviewDiff(options) {
-  const all = runRuleChecks(options.files, options.rules);
+  const all = runRuleChecks(options.files, options.rules, options.changedFiles);
   let modelError;
-  if (options.reviewer) {
+  const modelRules = options.rules.filter((rule) => rule.requiresChange === void 0);
+  if (options.reviewer && modelRules.length > 0) {
     try {
       const seen = new Set(all.map(key));
       const fromModel = await options.reviewer.review({
-        rules: options.rules,
+        rules: modelRules,
         files: options.files
       });
       for (const finding of fromModel) {
@@ -950,7 +992,7 @@ function toSarif(options) {
       name: rule.name,
       shortDescription: { text: rule.name },
       defaultConfiguration: { level: sarifLevel(rule.confidence) },
-      properties: { confidence: rule.confidence, kind: rule.pattern ? "pattern" : "model" }
+      properties: { confidence: rule.confidence, kind: ruleKind(rule) }
     };
     const full = rule.message ?? rule.description;
     if (full) descriptor.fullDescription = { text: full };
@@ -1145,11 +1187,12 @@ function settingsFromArgs(argv, env) {
 }
 function describeRules(rules) {
   return rules.map((r) => {
-    const kind = r.pattern ? "pattern" : "model only";
+    const kind = { pattern: "pattern", "requires-change": "changed files", model: "model only" }[ruleKind(r)];
     const scope = r.paths.length > 0 ? r.paths.join(", ") : "all files";
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
       r.unless ? "unless" : "",
+      r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== void 0 ? "suggests fix" : ""
     ].filter((x) => x !== "");
     return `line ${r.line}: ${r.name}  [${kind}; confidence ${r.confidence.toFixed(2)}; ${scope}${extras.length > 0 ? "; " + extras.join("; ") : ""}]`;
@@ -1199,9 +1242,12 @@ async function run(deps) {
   if (settings.checkRules) {
     const path = (0, import_node_path.resolve)(env.GITHUB_WORKSPACE ?? process.cwd(), settings.rulesPath);
     const rules2 = loadRules(path);
-    const withPattern = rules2.filter((r) => r.pattern).length;
+    const count = (kind) => rules2.filter((r) => ruleKind(r) === kind).length;
+    const companions = count("requires-change");
     for (const line of describeRules(rules2)) log(line);
-    log(`${rules2.length} rule(s) OK: ${withPattern} with a pattern, ${rules2.length - withPattern} model only.`);
+    log(
+      `${rules2.length} rule(s) OK: ${count("pattern")} with a pattern, ` + (companions > 0 ? `${companions} on changed files, ` : "") + `${count("model")} model only.`
+    );
     return 0;
   }
   if (settings.modelApiKey !== "" && inActions) log(`::add-mask::${settings.modelApiKey}`);
@@ -1253,7 +1299,7 @@ async function run(deps) {
   if (files.length < allFiles.length) {
     log(`Skipped ${allFiles.length - files.length} file(s) matching exclude.`);
   }
-  const result = await reviewDiff({ files, rules, threshold: settings.threshold, reviewer });
+  const result = await reviewDiff({ files, changedFiles: allFiles, rules, threshold: settings.threshold, reviewer });
   if (settings.json) {
     log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length }, null, 2));
   } else {

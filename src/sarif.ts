@@ -4,7 +4,7 @@
  */
 
 import type { Finding } from "./checks";
-import type { Rule } from "./rules";
+import { ruleKind, type Rule } from "./rules";
 
 export const SARIF_SCHEMA = "https://json.schemastore.org/sarif-2.1.0.json";
 const TOOL_URI = "https://github.com/narayana006/ai-pr-reviewer-action";
@@ -50,7 +50,7 @@ export function toSarif(options: SarifOptions): object {
       name: rule.name,
       shortDescription: { text: rule.name },
       defaultConfiguration: { level: sarifLevel(rule.confidence) },
-      properties: { confidence: rule.confidence, kind: rule.pattern ? "pattern" : "model" },
+      properties: { confidence: rule.confidence, kind: ruleKind(rule) },
     };
     const full = rule.message ?? rule.description;
     if (full) descriptor.fullDescription = { text: full };
