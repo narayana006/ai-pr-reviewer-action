@@ -176,12 +176,18 @@ export function settingsFromArgs(argv: string[], env: Env): Settings {
 /** One line per rule, for `--check-rules`. */
 export function describeRules(rules: Rule[]): string[] {
   return rules.map((r) => {
-    const kind = { pattern: "pattern", "requires-change": "changed files", model: "model only" }[ruleKind(r)];
+    const kind = {
+      pattern: "pattern",
+      "requires-change": "changed files",
+      "new-file": "new files",
+      model: "model only",
+    }[ruleKind(r)];
     const scope = r.paths.length > 0 ? r.paths.join(", ") : "all files";
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
       r.multiline ? "multiline" : "",
       r.removed ? "removed lines" : "",
+      r.newFile && ruleKind(r) !== "new-file" ? "new files only" : "",
       r.unless ? "unless" : "",
       r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== undefined ? "suggests fix" : "",
@@ -265,10 +271,12 @@ export async function run(deps: RunDeps): Promise<number> {
     const rules = loadRules(path);
     const count = (kind: string) => rules.filter((r) => ruleKind(r) === kind).length;
     const companions = count("requires-change");
+    const newFiles = count("new-file");
     for (const line of describeRules(rules)) log(line);
     log(
       `${rules.length} rule(s) OK: ${count("pattern")} with a pattern, ` +
         (companions > 0 ? `${companions} on changed files, ` : "") +
+        (newFiles > 0 ? `${newFiles} on new files, ` : "") +
         `${count("model")} model only.`,
     );
     return 0;

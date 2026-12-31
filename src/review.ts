@@ -35,8 +35,11 @@ export async function reviewDiff(options: ReviewOptions): Promise<ReviewResult> 
 
   // Whether a companion file changed is a fact about the whole diff. The model
   // sees the diff in parts, so those rules are left to the deterministic check.
-  // So are `removed` rules, because model findings must be on added lines.
-  const modelRules = options.rules.filter((rule) => rule.requiresChange === undefined && !rule.removed);
+  // So are `removed` rules, because model findings must be on added lines, and
+  // `new-file` rules, because the model is not told which files are new.
+  const modelRules = options.rules.filter(
+    (rule) => rule.requiresChange === undefined && !rule.removed && !rule.newFile,
+  );
   if (options.reviewer && modelRules.length > 0) {
     try {
       const seen = new Set(all.map(key));

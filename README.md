@@ -2,14 +2,14 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, `new-file` rules for files that should not be added, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
 1. You write rules in `.ai-review.md`. Each rule is a heading, a plain-English description and, optionally, a pattern.
 2. On a pull request the action fetches the diff, splits it into hunks, and checks every **added** line against the rules that apply to that file (rules with `removed: true` check the deleted lines instead).
-3. Rules with a `pattern` or a `requires-change` setting are checked deterministically, with no model and no network calls beyond the GitHub API.
-4. If (and only if) you configure a model endpoint, the rules (except `requires-change` and `removed` rules) and the diff are also sent there, and the model's findings are validated and merged in.
+3. Rules with a `pattern`, `requires-change` or `new-file` setting are checked deterministically, with no model and no network calls beyond the GitHub API.
+4. If (and only if) you configure a model endpoint, the rules (except `requires-change`, `removed` and `new-file` rules) and the diff are also sent there, and the model's findings are validated and merged in.
 5. Findings below the confidence threshold are dropped. The rest are posted as one review with inline comments.
 
 ## Quick start
@@ -116,6 +116,7 @@ Every `## ` heading starts a rule. Bullets of the form `- key: value` under the 
 | `removed` | `true` to match the pattern against deleted lines instead of added ones. Needs `pattern`; cannot be combined with `multiline` or `replace`. See [Lines that must not be removed](#lines-that-must-not-be-removed). |
 | `unless` | Regular expression (same flags as `pattern`). A line that matches `pattern` but also matches `unless` is not reported, for example `pattern: TODO` with `unless: TODO\(#\d+\)`. Needs `pattern`. Applies to pattern checks only. |
 | `requires-change` | Comma-separated globs. The rule is reported only when no changed file matches any of them. See [Files that must change together](#files-that-must-change-together). |
+| `new-file` | `true` to apply the rule only to files the pull request adds. Without `pattern` or `requires-change`, each such file is reported once. Cannot be combined with `removed`. See [Files that must not be added](#files-that-must-not-be-added). |
 | `ignore-case` | `true` to match the pattern case-insensitively. |
 | `replace` | Replacement for the matched text (`$1` groups work). Produces a GitHub suggestion the author can apply with one click. Needs `pattern`. |
 | `message` | Comment text. Default: the rule's description. |
@@ -123,7 +124,7 @@ Every `## ` heading starts a rule. Bullets of the form `- key: value` under the 
 
 Globs support `*`, `**` and `?`. A glob without a slash (`*.md`) matches in any directory; a glob ending in a slash (`src/`) matches everything below it.
 
-A rule with neither `pattern` nor `requires-change` is plain English only. It is skipped by the deterministic checks and used only by the model reviewer. Mistakes in the file (an invalid regular expression, a confidence outside 0 to 1, a duplicate rule name) fail the run with the line number.
+A rule without `pattern`, `requires-change` or `new-file` is plain English only. It is skipped by the deterministic checks and used only by the model reviewer. Mistakes in the file (an invalid regular expression, a confidence outside 0 to 1, a duplicate rule name) fail the run with the line number.
 
 See [examples/.ai-review.md](examples/.ai-review.md) for a complete file.
 
@@ -211,6 +212,34 @@ migrations/007_add_email.sql:1  [Document schema changes]  confidence 0.90  (rul
 - Files skipped by the global `exclude` still count as changed, so you can exclude `package-lock.json` from review and also require it.
 - Together with `pattern`, every matching line is reported, but only while the required change is missing.
 - Only the fact that a file changed is checked, not what changed in it. These rules are never sent to the model reviewer.
+
+## Files that must not be added
+
+`new-file: true` limits a rule to files the pull request creates. On its own it reports each of those files, for things such as committed environment files or a folder that is closed to new code:
+
+```markdown
+## No environment files
+- paths: .env, .env.*
+- exclude: .env.example
+- new-file: true
+- confidence: 0.95
+
+Environment files hold secrets. Commit .env.example instead.
+```
+
+For a diff that creates `services/api/.env` this prints:
+
+```text
+services/api/.env:1  [No environment files]  confidence 0.95  (rule)
+    Environment files hold secrets. Commit .env.example instead.
+1 finding at or above confidence 0.80
+```
+
+- Each new file is reported once, on its first line. Editing a file that already exists is not reported, and neither is renaming or moving one.
+- With `pattern`, only the added lines of new files are checked, so old files are left alone when you introduce a stricter rule.
+- With `requires-change`, only new files need the companion change, for example a new migration but not an edited one.
+- New files that are binary or empty have no line to comment on, so they are not reported.
+- These rules are never sent to the model reviewer.
 
 ## Suppressing a finding on one line
 
@@ -335,7 +364,7 @@ The model reviewer is off by default. To turn it on, point the action at any HTT
 
 What happens when it is on:
 
-- The request is a `POST` with `{"model", "temperature": 0, "messages": [system, user]}`; the user message contains your rules (except `requires-change` and `removed` rules) and the diff with line numbers. **Your diff leaves GitHub and goes to that endpoint.**
+- The request is a `POST` with `{"model", "temperature": 0, "messages": [system, user]}`; the user message contains your rules (except `requires-change`, `removed` and `new-file` rules) and the diff with line numbers. **Your diff leaves GitHub and goes to that endpoint.**
 - The reply must contain JSON of the form `{"findings": [{"rule", "path", "line", "message", "confidence", "suggestion"}]}`, either as the message content of a chat completions response or as the response body itself.
 - A finding is kept only if it names one of your rules, points at an added line in the diff, and the rule's `paths` cover that file. Everything else is discarded.
 - If the endpoint fails or returns something unusable, a warning is logged and the deterministic findings are still reported.
@@ -370,6 +399,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] `removed` setting for patterns that check deleted lines
 - [x] `unless` setting to exempt lines from a pattern rule
 - [x] `requires-change` setting to report a change that is missing its companion file (docs, lockfile, changelog)
+- [x] `new-file` setting to report added files, or to limit a rule to them
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
 - [x] Splitting a single file that is larger than one model request, between hunks or, if needed, between lines
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
@@ -381,7 +411,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 
 ## Limitations
 
-- Plain-English rules without a `pattern` or `requires-change` do nothing unless a model endpoint is configured.
+- Plain-English rules without a `pattern`, `requires-change` or `new-file` do nothing unless a model endpoint is configured.
 - Patterns see changed lines only: added lines one at a time, a block of consecutive added lines with `multiline`, or single deleted lines with `removed`. They cannot see unchanged lines.
 - The model path has been exercised only with fakes. Reply quality, token limits and cost with a real service are untested. Each request carries at most about 60,000 characters of diff and one run makes at most `model-max-requests` requests (default 4); whatever does not fit is not reviewed by the model, and the affected files are listed in the log.
 - Diff content is untrusted input to the model. Findings are validated against your rules and the diff, but a model can still be wrong or be steered by text in the diff.

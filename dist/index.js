@@ -344,6 +344,7 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "pattern",
   "unless",
   "requires-change",
+  "new-file",
   "ignore-case",
   "multiline",
   "removed",
@@ -427,6 +428,13 @@ function finish(draft) {
     const globs = splitList(requiresChange.value);
     if (globs.length === 0) throw new RuleError("requires-change is empty", requiresChange.line);
     rule.requiresChange = globs;
+  }
+  const newFile = get("new-file");
+  if (newFile && isOn(newFile.value)) {
+    if (rule.removed) {
+      throw new RuleError("new-file cannot be combined with removed (a new file has no removed lines)", newFile.line);
+    }
+    rule.newFile = true;
   }
   const replace = get("replace");
   if (replace) {
@@ -529,7 +537,8 @@ function ruleApplies(rule, path) {
 }
 function ruleKind(rule) {
   if (rule.pattern) return "pattern";
-  return rule.requiresChange ? "requires-change" : "model";
+  if (rule.requiresChange) return "requires-change";
+  return rule.newFile ? "new-file" : "model";
 }
 
 // src/model.ts
@@ -827,22 +836,24 @@ function companionMissing(rule, changed) {
   if (globs === void 0) return true;
   return !changed.some((file) => file.status !== "deleted" && matchesAny(globs, file.path));
 }
+var inScope = (rule, file) => (!rule.newFile || file.status === "added") && ruleApplies(rule, file.path);
 var commentText = (rule, fallback) => rule.message ?? (rule.description || fallback);
-function missingChangeFinding(rule, files) {
+function fileFindings(rule, files, fallback) {
+  const findings = [];
   for (const file of files) {
-    if (file.binary || file.status === "deleted" || !ruleApplies(rule, file.path)) continue;
+    if (file.binary || file.status === "deleted" || !inScope(rule, file)) continue;
     const first = addedLines(file)[0];
     if (!first) continue;
-    return {
+    findings.push({
       rule: rule.name,
       path: file.path,
       line: first.newLine,
-      message: commentText(rule, `This change also needs a change to ${rule.requiresChange.join(" or ")}.`),
+      message: commentText(rule, fallback),
       confidence: rule.confidence,
       source: "rule"
-    };
+    });
   }
-  return void 0;
+  return findings;
 }
 function patternFinding(rule, path, lines) {
   const text = lines.map((l) => l.content).join("\n");
@@ -899,13 +910,17 @@ function runRuleChecks(files, rules, changed = files) {
   const active = rules.filter((rule) => companionMissing(rule, changed));
   const patternRules = active.filter((rule) => rule.pattern !== void 0);
   for (const rule of active) {
-    if (rule.pattern !== void 0 || rule.requiresChange === void 0) continue;
-    const finding = missingChangeFinding(rule, files);
-    if (finding) findings.push(finding);
+    const kind = ruleKind(rule);
+    if (kind === "requires-change") {
+      const fallback = `This change also needs a change to ${rule.requiresChange.join(" or ")}.`;
+      findings.push(...fileFindings(rule, files, fallback).slice(0, 1));
+    } else if (kind === "new-file") {
+      findings.push(...fileFindings(rule, files, `Adds a file covered by the rule "${rule.name}".`));
+    }
   }
   for (const file of files) {
     if (file.binary) continue;
-    const applicable = patternRules.filter((rule) => ruleApplies(rule, file.path));
+    const applicable = patternRules.filter((rule) => inScope(rule, file));
     if (applicable.length === 0) continue;
     for (const rule of applicable) {
       if (rule.removed) {
@@ -965,7 +980,9 @@ var key = (f) => `${f.path}:${f.side ?? "new"}:${f.line}:${f.rule.toLowerCase()}
 async function reviewDiff(options) {
   const all = runRuleChecks(options.files, options.rules, options.changedFiles);
   let modelError;
-  const modelRules = options.rules.filter((rule) => rule.requiresChange === void 0 && !rule.removed);
+  const modelRules = options.rules.filter(
+    (rule) => rule.requiresChange === void 0 && !rule.removed && !rule.newFile
+  );
   if (options.reviewer && modelRules.length > 0) {
     try {
       const seen = new Set(all.map(key));
@@ -1289,12 +1306,18 @@ function settingsFromArgs(argv, env) {
 }
 function describeRules(rules) {
   return rules.map((r) => {
-    const kind = { pattern: "pattern", "requires-change": "changed files", model: "model only" }[ruleKind(r)];
+    const kind = {
+      pattern: "pattern",
+      "requires-change": "changed files",
+      "new-file": "new files",
+      model: "model only"
+    }[ruleKind(r)];
     const scope = r.paths.length > 0 ? r.paths.join(", ") : "all files";
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
       r.multiline ? "multiline" : "",
       r.removed ? "removed lines" : "",
+      r.newFile && ruleKind(r) !== "new-file" ? "new files only" : "",
       r.unless ? "unless" : "",
       r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== void 0 ? "suggests fix" : ""
@@ -1348,9 +1371,10 @@ async function run(deps) {
     const rules2 = loadRules(path);
     const count = (kind) => rules2.filter((r) => ruleKind(r) === kind).length;
     const companions = count("requires-change");
+    const newFiles = count("new-file");
     for (const line of describeRules(rules2)) log(line);
     log(
-      `${rules2.length} rule(s) OK: ${count("pattern")} with a pattern, ` + (companions > 0 ? `${companions} on changed files, ` : "") + `${count("model")} model only.`
+      `${rules2.length} rule(s) OK: ${count("pattern")} with a pattern, ` + (companions > 0 ? `${companions} on changed files, ` : "") + (newFiles > 0 ? `${newFiles} on new files, ` : "") + `${count("model")} model only.`
     );
     return 0;
   }

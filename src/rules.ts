@@ -17,8 +17,10 @@
  * lines, so it can span line breaks.
  * With `removed: true` it is matched against deleted lines instead.
  * A rule with `requires-change` is reported only when no changed file matches
- * those globs; it does not need a pattern. A rule with neither is only used by
- * the optional model reviewer.
+ * those globs; it does not need a pattern.
+ * With `new-file: true` a rule only looks at files the diff adds; without a
+ * pattern or `requires-change` it reports each of those files once.
+ * A rule with none of these is only used by the optional model reviewer.
  */
 
 export interface Rule {
@@ -39,6 +41,8 @@ export interface Rule {
   removed?: boolean;
   /** Globs of companion files; the rule is satisfied when one of them changed too. */
   requiresChange?: string[];
+  /** Only look at files the diff adds; on its own, report each of them once. */
+  newFile?: boolean;
   /** Replacement text for a suggested fix (supports $1 style groups). */
   replace?: string;
   /** Comment text; falls back to the description. */
@@ -63,6 +67,7 @@ const KNOWN_KEYS = new Set([
   "pattern",
   "unless",
   "requires-change",
+  "new-file",
   "ignore-case",
   "multiline",
   "removed",
@@ -169,6 +174,14 @@ function finish(draft: Draft): Rule {
     const globs = splitList(requiresChange.value);
     if (globs.length === 0) throw new RuleError("requires-change is empty", requiresChange.line);
     rule.requiresChange = globs;
+  }
+
+  const newFile = get("new-file");
+  if (newFile && isOn(newFile.value)) {
+    if (rule.removed) {
+      throw new RuleError("new-file cannot be combined with removed (a new file has no removed lines)", newFile.line);
+    }
+    rule.newFile = true;
   }
 
   const replace = get("replace");
@@ -286,8 +299,9 @@ export function ruleApplies(rule: Rule, path: string): boolean {
   return rule.paths.length === 0 || matchesAny(rule.paths, path);
 }
 
-/** How a rule is checked: by its pattern, by the list of changed files, or only by the model. */
-export function ruleKind(rule: Rule): "pattern" | "requires-change" | "model" {
+/** How a rule is checked: by its pattern, by which files changed or were added, or only by the model. */
+export function ruleKind(rule: Rule): "pattern" | "requires-change" | "new-file" | "model" {
   if (rule.pattern) return "pattern";
-  return rule.requiresChange ? "requires-change" : "model";
+  if (rule.requiresChange) return "requires-change";
+  return rule.newFile ? "new-file" : "model";
 }

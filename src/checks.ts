@@ -1,10 +1,11 @@
 /**
  * Deterministic rule checks: each rule's `pattern` against added lines
- * (or removed ones, with `removed`), and `requires-change` against the list of changed files.
+ * (or removed ones, with `removed`), `requires-change` against the list of
+ * changed files, and `new-file` against the files the diff adds.
  */
 
 import { addedBlocks, addedLines, removedLines, type DiffLine, type FileDiff } from "./diff";
-import { matchesAny, ruleApplies, type Rule } from "./rules";
+import { matchesAny, ruleApplies, ruleKind, type Rule } from "./rules";
 
 export interface Finding {
   rule: string;
@@ -33,24 +34,29 @@ function companionMissing(rule: Rule, changed: FileDiff[]): boolean {
   return !changed.some((file) => file.status !== "deleted" && matchesAny(globs, file.path));
 }
 
+/** True when the rule's globs select the file and, with `new-file`, the diff adds it. */
+const inScope = (rule: Rule, file: FileDiff) =>
+  (!rule.newFile || file.status === "added") && ruleApplies(rule, file.path);
+
 const commentText = (rule: Rule, fallback: string) => rule.message ?? (rule.description || fallback);
 
-/** One finding on the first added line of the first file the rule applies to. */
-function missingChangeFinding(rule: Rule, files: FileDiff[]): Finding | undefined {
+/** One finding on the first added line of each file the rule applies to. */
+function fileFindings(rule: Rule, files: FileDiff[], fallback: string): Finding[] {
+  const findings: Finding[] = [];
   for (const file of files) {
-    if (file.binary || file.status === "deleted" || !ruleApplies(rule, file.path)) continue;
+    if (file.binary || file.status === "deleted" || !inScope(rule, file)) continue;
     const first = addedLines(file)[0];
     if (!first) continue;
-    return {
+    findings.push({
       rule: rule.name,
       path: file.path,
       line: first.newLine!,
-      message: commentText(rule, `This change also needs a change to ${rule.requiresChange!.join(" or ")}.`),
+      message: commentText(rule, fallback),
       confidence: rule.confidence,
       source: "rule",
-    };
+    });
   }
-  return undefined;
+  return findings;
 }
 
 /** The finding for a match on `lines` (one line, or a run of consecutive added lines). */
@@ -126,14 +132,19 @@ export function runRuleChecks(files: FileDiff[], rules: Rule[], changed: FileDif
   const patternRules = active.filter((rule) => rule.pattern !== undefined);
 
   for (const rule of active) {
-    if (rule.pattern !== undefined || rule.requiresChange === undefined) continue;
-    const finding = missingChangeFinding(rule, files);
-    if (finding) findings.push(finding);
+    const kind = ruleKind(rule);
+    if (kind === "requires-change") {
+      // The missing companion is one problem, so it is reported once per run.
+      const fallback = `This change also needs a change to ${rule.requiresChange!.join(" or ")}.`;
+      findings.push(...fileFindings(rule, files, fallback).slice(0, 1));
+    } else if (kind === "new-file") {
+      findings.push(...fileFindings(rule, files, `Adds a file covered by the rule "${rule.name}".`));
+    }
   }
 
   for (const file of files) {
     if (file.binary) continue;
-    const applicable = patternRules.filter((rule) => ruleApplies(rule, file.path));
+    const applicable = patternRules.filter((rule) => inScope(rule, file));
     if (applicable.length === 0) continue;
 
     for (const rule of applicable) {
