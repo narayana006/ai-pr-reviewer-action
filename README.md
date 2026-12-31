@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, `new-file` rules for files that should not be added, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, `new-file` rules for files that should not be added, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reviewing pull requests whose diff GitHub refuses to return in one piece, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -276,6 +276,19 @@ Outputs: `findings-count` and `comments-posted`. A table of findings is also wri
 
 Comments are posted only when the action runs inside GitHub Actions on a `pull_request` event with `dry-run` off and no `diff-file`. Each comment carries a hidden marker, so re-running on the same pull request does not repeat a comment that is already on that line.
 
+## Very large pull requests
+
+GitHub refuses to return the diff of a very large pull request (roughly more than 300 files) and answers with HTTP 406. The action then lists the changed files through `GET /repos/{owner}/{repo}/pulls/{number}/files`, 100 per request, and reviews the patch of each file. There is nothing to configure, and rules, comments and outputs work the same way. The log says when this happened:
+
+```text
+GitHub did not return the diff in one piece (HTTP 406); read 412 file(s) from the files API instead.
+::warning::GitHub returned no patch for 1 file(s), so their lines were not reviewed: "data/huge.json"
+```
+
+- GitHub can leave out the patch of a file, for example when it is very large. Such files are named in a warning (the first 10) unless `exclude` covers them. They still count as changed for `requires-change`.
+- The API lists at most 3000 files per pull request. When that limit is reached, a warning says that further files were not reviewed.
+- The fallback has been tested against fake GitHub responses only, not on a live pull request.
+
 ## Protecting the rules
 
 By default the rules file is read from the workspace, which on a `pull_request` event is the pull request's own code. A pull request can therefore weaken or delete the rules it is reviewed against. Set `rules-from-base: "true"` to read the file from the pull request's base commit instead:
@@ -400,6 +413,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] `unless` setting to exempt lines from a pattern rule
 - [x] `requires-change` setting to report a change that is missing its companion file (docs, lockfile, changelog)
 - [x] `new-file` setting to report added files, or to limit a rule to them
+- [x] Reviewing pull requests whose diff is too large for GitHub to return, file by file through the files API
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
 - [x] Splitting a single file that is larger than one model request, between hunks or, if needed, between lines
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
@@ -415,7 +429,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - Patterns see changed lines only: added lines one at a time, a block of consecutive added lines with `multiline`, or single deleted lines with `removed`. They cannot see unchanged lines.
 - The model path has been exercised only with fakes. Reply quality, token limits and cost with a real service are untested. Each request carries at most about 60,000 characters of diff and one run makes at most `model-max-requests` requests (default 4); whatever does not fit is not reviewed by the model, and the affected files are listed in the log.
 - Diff content is untrusted input to the model. Findings are validated against your rules and the diff, but a model can still be wrong or be steered by text in the diff.
-- GitHub refuses to return very large pull request diffs (roughly more than 300 files); the action fails with GitHub's error in that case.
+- On [very large pull requests](#very-large-pull-requests) GitHub lists at most 3000 files and may leave out the patch of some; whatever is missing is not reviewed, and the log warns about it.
 - Pull requests from forks get a read-only token, so comments cannot be posted; the action logs a warning and still reports findings in the log and job summary, and as annotations when `annotations` is on.
 - On `pull_request` events the rules file comes from the pull request's own checkout unless `rules-from-base` is on, so by default a pull request can change the rules it is reviewed against. Reading from the base commit has been tested against a fake GitHub client only.
 

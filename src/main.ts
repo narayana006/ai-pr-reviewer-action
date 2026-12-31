@@ -13,11 +13,12 @@
 import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { resolve } from "node:path";
 import { parseDiff, type FileDiff } from "./diff";
-import { createRestClient, GitHubApiError, type GitHubClient } from "./github";
+import { diffFromFiles, MAX_LISTED_FILES } from "./files";
+import { createRestClient, GitHubApiError, type GitHubClient, type PullRequestRef } from "./github";
 import { createHttpReviewer, type ModelReviewer } from "./model";
 import { findingLocation, formatReport, postReview, reviewDiff, type ReviewResult } from "./review";
 import { globToRegExp, parseRules, ruleKind, type Rule } from "./rules";
-import { toAnnotations } from "./annotations";
+import { escapeData, toAnnotations } from "./annotations";
 import { toSarif } from "./sarif";
 
 /** Reported as the tool version in SARIF output. */
@@ -254,6 +255,39 @@ export interface RunDeps {
   readStdin?: () => string;
 }
 
+/**
+ * The changed files of the pull request. When GitHub refuses to return the
+ * diff because it is too large (HTTP 406), the files are listed page by page
+ * instead, and anything that way cannot cover is reported as a warning.
+ */
+async function fetchPullRequestFiles(
+  github: GitHubClient,
+  pr: PullRequestRef,
+  exclude: string[],
+  log: (line: string) => void,
+): Promise<FileDiff[]> {
+  try {
+    return parseDiff(await github.getPullRequestDiff(pr));
+  } catch (err) {
+    if (!(err instanceof GitHubApiError) || err.status !== 406) throw err;
+  }
+  const listed = await github.listPullRequestFiles(pr);
+  log(`GitHub did not return the diff in one piece (HTTP 406); read ${listed.length} file(s) from the files API instead.`);
+  if (listed.length >= MAX_LISTED_FILES) {
+    log(`::warning::GitHub lists at most ${MAX_LISTED_FILES} files; any further files in this pull request were not reviewed.`);
+  }
+  const { files, withoutPatch } = diffFromFiles(listed);
+  const patterns = exclude.map((g) => globToRegExp(g));
+  const missed = withoutPatch.filter((path) => !patterns.some((p) => p.test(path)));
+  if (missed.length > 0) {
+    // Quoted, so a line break in a file name cannot start a workflow command.
+    const names = missed.slice(0, 10).map((path) => JSON.stringify(path)).join(", ");
+    const more = missed.length > 10 ? ` and ${missed.length - 10} more` : "";
+    log(`::warning::GitHub returned no patch for ${missed.length} file(s), so their lines were not reviewed: ${escapeData(names)}${more}`);
+  }
+  return files;
+}
+
 /** Runs one review and returns the process exit code. */
 export async function run(deps: RunDeps): Promise<number> {
   const { env, argv, log } = deps;
@@ -287,15 +321,16 @@ export async function run(deps: RunDeps): Promise<number> {
   let rules: Rule[] | undefined;
   const reviewer = deps.reviewer ?? buildReviewer(settings);
 
-  let diffText: string;
+  let allFiles: FileDiff[];
   let target: { pr: { owner: string; repo: string; number: number }; sha: string } | null = null;
   let github: GitHubClient | undefined;
 
   if (settings.diffFile !== "") {
-    diffText =
+    const diffText =
       settings.diffFile === "-"
         ? (deps.readStdin ?? (() => readFileSync(0, "utf8")))()
         : readFileSync(resolve(workspace, settings.diffFile), "utf8");
+    allFiles = parseDiff(diffText);
     if (settings.rulesFromBase) {
       log("rules-from-base has no effect with diff-file; reading rules from the workspace.");
     }
@@ -330,11 +365,10 @@ export async function run(deps: RunDeps): Promise<number> {
       rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`);
       log(`Read ${rules.length} rule(s) from ${path} on the base commit ${baseSha.slice(0, 12)}.`);
     }
-    diffText = await github.getPullRequestDiff(target.pr);
+    allFiles = await fetchPullRequestFiles(github, target.pr, settings.exclude, log);
   }
   rules ??= loadRules(resolve(workspace, settings.rulesPath));
 
-  const allFiles = parseDiff(diffText);
   const files = excludeFiles(allFiles, settings.exclude);
   if (files.length < allFiles.length) {
     log(`Skipped ${allFiles.length - files.length} file(s) matching exclude.`);

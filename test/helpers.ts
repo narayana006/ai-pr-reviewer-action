@@ -1,6 +1,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { ExistingComment, GitHubClient, PullRequestRef, RepoRef, ReviewComment } from "../src/github";
+import type { PullRequestFile } from "../src/files";
 import type { FetchLike } from "../src/model";
 
 // Compiled tests live in build/test, fixtures stay in the source tree.
@@ -12,6 +13,9 @@ export class FakeGitHub implements GitHubClient {
   reviews: { pr: PullRequestRef; commitId: string; body: string; comments: ReviewComment[] }[] = [];
   existing: ExistingComment[] = [];
   failCreateWith: Error | null = null;
+  failDiffWith: Error | null = null;
+  /** Served by listPullRequestFiles. */
+  listed: PullRequestFile[] = [];
   /** Files by "ref:path", served by getFileContent. */
   files = new Map<string, string>();
   fileRequests: { repo: RepoRef; path: string; ref: string }[] = [];
@@ -19,7 +23,11 @@ export class FakeGitHub implements GitHubClient {
   constructor(readonly diff: string) {}
 
   async getPullRequestDiff(): Promise<string> {
+    if (this.failDiffWith) throw this.failDiffWith;
     return this.diff;
+  }
+  async listPullRequestFiles(): Promise<PullRequestFile[]> {
+    return this.listed;
   }
   async getFileContent(repo: RepoRef, path: string, ref: string): Promise<string | null> {
     this.fileRequests.push({ repo, path, ref });

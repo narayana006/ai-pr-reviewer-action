@@ -231,6 +231,29 @@ function isCommentableRange(files, path, start, end) {
   });
 }
 
+// src/files.ts
+var MAX_LISTED_FILES = 3e3;
+var STATUS = { added: "added", removed: "deleted", renamed: "renamed" };
+function toFileDiff(file) {
+  const parsed = file.patch === void 0 ? void 0 : parseDiff(`--- a/file
++++ b/file
+${file.patch}`)[0];
+  return {
+    path: file.filename,
+    oldPath: file.previousFilename ?? file.filename,
+    status: STATUS[file.status] ?? "modified",
+    binary: false,
+    hunks: parsed?.hunks ?? []
+  };
+}
+function diffFromFiles(listed) {
+  return {
+    files: listed.map(toFileDiff),
+    // Binary files, pure renames and mode changes have no changed lines to miss.
+    withoutPatch: listed.filter((f) => f.patch === void 0 && f.changes > 0).map((f) => f.filename)
+  };
+}
+
 // src/github.ts
 var GitHubApiError = class extends Error {
   constructor(status, action, detail) {
@@ -271,6 +294,30 @@ function createRestClient(options) {
   return {
     getPullRequestDiff(pr) {
       return call("fetching the pull request diff", "GET", base(pr), "application/vnd.github.diff");
+    },
+    async listPullRequestFiles(pr) {
+      const files = [];
+      const perPage = 100;
+      for (let page = 1; page <= MAX_LISTED_FILES / perPage; page++) {
+        const text = await call(
+          "listing the pull request files",
+          "GET",
+          `${base(pr)}/files?per_page=${perPage}&page=${page}`,
+          "application/vnd.github+json"
+        );
+        const batch = JSON.parse(text);
+        for (const item of batch) {
+          files.push({
+            filename: item.filename,
+            status: item.status,
+            changes: item.changes ?? 0,
+            ...item.previous_filename !== void 0 ? { previousFilename: item.previous_filename } : {},
+            ...item.patch !== void 0 ? { patch: item.patch } : {}
+          });
+        }
+        if (batch.length < perPage) break;
+      }
+      return files;
     },
     async getFileContent(repo, path, ref) {
       const encodedPath = path.split("/").map(encodeURIComponent).join("/");
@@ -1357,6 +1404,27 @@ function buildReviewer(settings) {
     maxRequests: settings.modelMaxRequests
   });
 }
+async function fetchPullRequestFiles(github, pr, exclude, log) {
+  try {
+    return parseDiff(await github.getPullRequestDiff(pr));
+  } catch (err) {
+    if (!(err instanceof GitHubApiError) || err.status !== 406) throw err;
+  }
+  const listed = await github.listPullRequestFiles(pr);
+  log(`GitHub did not return the diff in one piece (HTTP 406); read ${listed.length} file(s) from the files API instead.`);
+  if (listed.length >= MAX_LISTED_FILES) {
+    log(`::warning::GitHub lists at most ${MAX_LISTED_FILES} files; any further files in this pull request were not reviewed.`);
+  }
+  const { files, withoutPatch } = diffFromFiles(listed);
+  const patterns = exclude.map((g) => globToRegExp(g));
+  const missed = withoutPatch.filter((path) => !patterns.some((p) => p.test(path)));
+  if (missed.length > 0) {
+    const names = missed.slice(0, 10).map((path) => JSON.stringify(path)).join(", ");
+    const more = missed.length > 10 ? ` and ${missed.length - 10} more` : "";
+    log(`::warning::GitHub returned no patch for ${missed.length} file(s), so their lines were not reviewed: ${escapeData(names)}${more}`);
+  }
+  return files;
+}
 async function run(deps) {
   const { env, argv, log } = deps;
   const inActions = env.GITHUB_ACTIONS === "true";
@@ -1382,11 +1450,12 @@ async function run(deps) {
   const workspace = env.GITHUB_WORKSPACE ?? process.cwd();
   let rules;
   const reviewer = deps.reviewer ?? buildReviewer(settings);
-  let diffText;
+  let allFiles;
   let target = null;
   let github;
   if (settings.diffFile !== "") {
-    diffText = settings.diffFile === "-" ? (deps.readStdin ?? (() => (0, import_node_fs.readFileSync)(0, "utf8")))() : (0, import_node_fs.readFileSync)((0, import_node_path.resolve)(workspace, settings.diffFile), "utf8");
+    const diffText = settings.diffFile === "-" ? (deps.readStdin ?? (() => (0, import_node_fs.readFileSync)(0, "utf8")))() : (0, import_node_fs.readFileSync)((0, import_node_path.resolve)(workspace, settings.diffFile), "utf8");
+    allFiles = parseDiff(diffText);
     if (settings.rulesFromBase) {
       log("rules-from-base has no effect with diff-file; reading rules from the workspace.");
     }
@@ -1419,10 +1488,9 @@ async function run(deps) {
       rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`);
       log(`Read ${rules.length} rule(s) from ${path} on the base commit ${baseSha.slice(0, 12)}.`);
     }
-    diffText = await github.getPullRequestDiff(target.pr);
+    allFiles = await fetchPullRequestFiles(github, target.pr, settings.exclude, log);
   }
   rules ??= loadRules((0, import_node_path.resolve)(workspace, settings.rulesPath));
-  const allFiles = parseDiff(diffText);
   const files = excludeFiles(allFiles, settings.exclude);
   if (files.length < allFiles.length) {
     log(`Skipped ${allFiles.length - files.length} file(s) matching exclude.`);

@@ -1,5 +1,6 @@
 /** The few GitHub REST calls the action needs, behind an interface tests can fake. */
 
+import { MAX_LISTED_FILES, type PullRequestFile } from "./files";
 import type { FetchLike } from "./model";
 
 export interface PullRequestRef {
@@ -32,7 +33,10 @@ export interface RepoRef {
 }
 
 export interface GitHubClient {
+  /** The whole diff. GitHub answers HTTP 406 when it is too large to return. */
   getPullRequestDiff(pr: PullRequestRef): Promise<string>;
+  /** The changed files with one patch each, for diffs that are too large (at most 3000 files). */
+  listPullRequestFiles(pr: PullRequestRef): Promise<PullRequestFile[]>;
   /** Raw content of a file at a commit, or null when the file does not exist there. */
   getFileContent(repo: RepoRef, path: string, ref: string): Promise<string | null>;
   listReviewComments(pr: PullRequestRef): Promise<ExistingComment[]>;
@@ -97,6 +101,37 @@ export function createRestClient(options: RestClientOptions): GitHubClient {
   return {
     getPullRequestDiff(pr) {
       return call("fetching the pull request diff", "GET", base(pr), "application/vnd.github.diff");
+    },
+
+    async listPullRequestFiles(pr) {
+      const files: PullRequestFile[] = [];
+      const perPage = 100;
+      for (let page = 1; page <= MAX_LISTED_FILES / perPage; page++) {
+        const text = await call(
+          "listing the pull request files",
+          "GET",
+          `${base(pr)}/files?per_page=${perPage}&page=${page}`,
+          "application/vnd.github+json",
+        );
+        const batch = JSON.parse(text) as {
+          filename: string;
+          status: string;
+          previous_filename?: string;
+          changes?: number;
+          patch?: string;
+        }[];
+        for (const item of batch) {
+          files.push({
+            filename: item.filename,
+            status: item.status,
+            changes: item.changes ?? 0,
+            ...(item.previous_filename !== undefined ? { previousFilename: item.previous_filename } : {}),
+            ...(item.patch !== undefined ? { patch: item.patch } : {}),
+          });
+        }
+        if (batch.length < perPage) break;
+      }
+      return files;
     },
 
     async getFileContent(repo, path, ref) {
