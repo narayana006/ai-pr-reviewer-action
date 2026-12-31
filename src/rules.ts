@@ -15,6 +15,7 @@
  * A rule with a `pattern` is checked deterministically against added lines.
  * With `multiline: true` the pattern is matched against whole blocks of added
  * lines, so it can span line breaks.
+ * With `removed: true` it is matched against deleted lines instead.
  * A rule with `requires-change` is reported only when no changed file matches
  * those globs; it does not need a pattern. A rule with neither is only used by
  * the optional model reviewer.
@@ -34,6 +35,8 @@ export interface Rule {
   unless?: RegExp;
   /** Match `pattern` against whole blocks of added lines instead of line by line. */
   multiline?: boolean;
+  /** Match `pattern` against removed lines instead of added ones. */
+  removed?: boolean;
   /** Globs of companion files; the rule is satisfied when one of them changed too. */
   requiresChange?: string[];
   /** Replacement text for a suggested fix (supports $1 style groups). */
@@ -62,6 +65,7 @@ const KNOWN_KEYS = new Set([
   "requires-change",
   "ignore-case",
   "multiline",
+  "removed",
   "replace",
   "message",
   "confidence",
@@ -133,6 +137,17 @@ function finish(draft: Draft): Rule {
   const multiline = get("multiline");
   if (multiline && !rule.pattern) {
     throw new RuleError("multiline needs a pattern in the same rule", multiline.line);
+  }
+
+  const removed = get("removed");
+  if (removed) {
+    if (!rule.pattern) throw new RuleError("removed needs a pattern in the same rule", removed.line);
+    if (isOn(removed.value)) {
+      // A deleted line cannot be rewritten, and multiline works on added blocks.
+      const clash = rule.multiline ? "multiline" : get("replace") ? "replace" : undefined;
+      if (clash) throw new RuleError(`removed cannot be combined with ${clash}`, removed.line);
+      rule.removed = true;
+    }
   }
 
   const unless = get("unless");

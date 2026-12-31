@@ -8,7 +8,7 @@
  */
 
 import type { Finding } from "./checks";
-import { sarifLevel } from "./sarif";
+import { messageText, sarifLevel } from "./sarif";
 
 export type AnnotationLevel = "error" | "warning" | "notice";
 
@@ -33,13 +33,12 @@ export function toAnnotation(finding: Finding): string {
   const start = finding.startLine ?? finding.line;
   const props = [
     `file=${escapeProperty(finding.path)}`,
-    `line=${start}`,
+    // A removed line has no number in the new file, so annotate the file itself.
+    ...(finding.side === "old" ? [] : [`line=${start}`]),
     ...(finding.startLine !== undefined ? [`endLine=${finding.line}`] : []),
     `title=${escapeProperty(`${finding.rule} (confidence ${finding.confidence.toFixed(2)})`)}`,
   ];
-  let text = finding.message;
-  if (finding.suggestion !== undefined) text += `\n\nSuggested fix:\n${finding.suggestion}`;
-  return `::${annotationLevel(finding.confidence)} ${props.join(",")}::${escapeData(text)}`;
+  return `::${annotationLevel(finding.confidence)} ${props.join(",")}::${escapeData(messageText(finding))}`;
 }
 
 /** Workflow commands for all findings, in the order given. */

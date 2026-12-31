@@ -211,6 +211,27 @@ export function addedLines(file: FileDiff): DiffLine[] {
   return file.hunks.flatMap((h) => h.lines.filter((l) => l.kind === "add"));
 }
 
+/**
+ * Removed lines that are really gone. A line that is added back in the same
+ * file with only its surrounding whitespace changed was moved or re-indented,
+ * so it is left out; each added copy accounts for one removed copy.
+ */
+export function removedLines(file: FileDiff): DiffLine[] {
+  const readded = new Map<string, number>();
+  for (const line of addedLines(file)) {
+    const text = line.content.trim();
+    readded.set(text, (readded.get(text) ?? 0) + 1);
+  }
+  return file.hunks
+    .flatMap((h) => h.lines.filter((l) => l.kind === "del"))
+    .filter((line) => {
+      const text = line.content.trim();
+      const copies = readded.get(text) ?? 0;
+      if (copies > 0) readded.set(text, copies - 1);
+      return copies === 0;
+    });
+}
+
 /** Added lines grouped into runs with no unchanged line in between. */
 export function addedBlocks(file: FileDiff): DiffLine[][] {
   const blocks: DiffLine[][] = [];

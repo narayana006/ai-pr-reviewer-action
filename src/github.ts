@@ -11,6 +11,8 @@ export interface PullRequestRef {
 export interface ExistingComment {
   path: string;
   line: number | null;
+  /** "LEFT" for a comment on a removed line. */
+  side?: "LEFT" | "RIGHT";
   body: string;
 }
 
@@ -19,6 +21,8 @@ export interface ReviewComment {
   line: number;
   /** First line of a multi-line comment. */
   startLine?: number;
+  /** "LEFT" anchors the comment to a removed line, by its old line number. Default: "RIGHT". */
+  side?: "LEFT" | "RIGHT";
   body: string;
 }
 
@@ -120,9 +124,14 @@ export function createRestClient(options: RestClientOptions): GitHubClient {
           `${base(pr)}/comments?per_page=${perPage}&page=${page}`,
           "application/vnd.github+json",
         );
-        const batch = JSON.parse(text) as { path?: string; line?: number | null; body?: string }[];
+        const batch = JSON.parse(text) as { path?: string; line?: number | null; side?: string; body?: string }[];
         for (const item of batch) {
-          comments.push({ path: item.path ?? "", line: item.line ?? null, body: item.body ?? "" });
+          comments.push({
+            path: item.path ?? "",
+            line: item.line ?? null,
+            ...(item.side === "LEFT" ? { side: "LEFT" as const } : {}),
+            body: item.body ?? "",
+          });
         }
         if (batch.length < perPage) break;
       }
@@ -136,7 +145,7 @@ export function createRestClient(options: RestClientOptions): GitHubClient {
         body: review.body,
         comments: review.comments.map((c) =>
           c.startLine === undefined
-            ? { path: c.path, line: c.line, side: "RIGHT", body: c.body }
+            ? { path: c.path, line: c.line, side: c.side ?? "RIGHT", body: c.body }
             : {
                 path: c.path,
                 start_line: c.startLine,

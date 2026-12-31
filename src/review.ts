@@ -27,7 +27,7 @@ export interface ReviewOptions {
   reviewer?: ModelReviewer;
 }
 
-const key = (f: Finding) => `${f.path}:${f.line}:${f.rule.toLowerCase()}`;
+const key = (f: Finding) => `${f.path}:${f.side ?? "new"}:${f.line}:${f.rule.toLowerCase()}`;
 
 export async function reviewDiff(options: ReviewOptions): Promise<ReviewResult> {
   const all = runRuleChecks(options.files, options.rules, options.changedFiles);
@@ -35,7 +35,8 @@ export async function reviewDiff(options: ReviewOptions): Promise<ReviewResult> 
 
   // Whether a companion file changed is a fact about the whole diff. The model
   // sees the diff in parts, so those rules are left to the deterministic check.
-  const modelRules = options.rules.filter((rule) => rule.requiresChange === undefined);
+  // So are `removed` rules, because model findings must be on added lines.
+  const modelRules = options.rules.filter((rule) => rule.requiresChange === undefined && !rule.removed);
   if (options.reviewer && modelRules.length > 0) {
     try {
       const seen = new Set(all.map(key));
@@ -107,7 +108,13 @@ export async function postReview(
 
   const existing = await client.listReviewComments(pr);
   const already = (f: Finding) =>
-    existing.some((c) => c.path === f.path && c.line === f.line && c.body.includes(commentMarker(f)));
+    existing.some(
+      (c) =>
+        c.path === f.path &&
+        c.line === f.line &&
+        (c.side === "LEFT") === (f.side === "old") &&
+        c.body.includes(commentMarker(f)),
+    );
 
   const fresh = findings.filter((f) => !already(f));
   result.duplicates = findings.length - fresh.length;
@@ -119,6 +126,7 @@ export async function postReview(
   const comments: ReviewComment[] = chosen.map((f) => {
     const comment: ReviewComment = { path: f.path, line: f.line, body: formatComment(f) };
     if (f.startLine !== undefined) comment.startLine = f.startLine;
+    if (f.side === "old") comment.side = "LEFT";
     return comment;
   });
   const noun = comments.length === 1 ? "finding" : "findings";
@@ -131,8 +139,9 @@ export async function postReview(
   return result;
 }
 
-/** "path:line", or "path:start-end" for a multi-line finding. */
+/** "path:line", "path:start-end" for a multi-line finding, "path:line (removed)" for a deleted line. */
 export function findingLocation(f: Finding): string {
+  if (f.side === "old") return `${f.path}:${f.line} (removed)`;
   return f.startLine === undefined ? `${f.path}:${f.line}` : `${f.path}:${f.startLine}-${f.line}`;
 }
 

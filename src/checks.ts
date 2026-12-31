@@ -1,9 +1,9 @@
 /**
- * Deterministic rule checks: each rule's `pattern` against added lines, and
- * `requires-change` against the list of changed files.
+ * Deterministic rule checks: each rule's `pattern` against added lines
+ * (or removed ones, with `removed`), and `requires-change` against the list of changed files.
  */
 
-import { addedBlocks, addedLines, type DiffLine, type FileDiff } from "./diff";
+import { addedBlocks, addedLines, removedLines, type DiffLine, type FileDiff } from "./diff";
 import { matchesAny, ruleApplies, type Rule } from "./rules";
 
 export interface Finding {
@@ -11,6 +11,8 @@ export interface Finding {
   path: string;
   /** Line number on the new side of the diff (the last line for a multi-line finding). */
   line: number;
+  /** Set when the finding is about a removed line; `line` is then its number in the old file. */
+  side?: "old";
   /** First line of a multi-line finding; absent when the finding covers one line. */
   startLine?: number;
   message: string;
@@ -74,6 +76,21 @@ function patternFinding(rule: Rule, path: string, lines: DiffLine[]): Finding | 
   return finding;
 }
 
+/** Findings of a `removed` rule: its pattern against the lines deleted from the file. */
+function removedFindings(rule: Rule, file: FileDiff): Finding[] {
+  return removedLines(file)
+    .filter((line) => rule.pattern!.test(line.content) && !rule.unless?.test(line.content))
+    .map((line) => ({
+      rule: rule.name,
+      path: file.path,
+      line: line.oldLine!,
+      side: "old",
+      message: commentText(rule, `Removes a line that matches the rule "${rule.name}".`),
+      confidence: rule.confidence,
+      source: "rule",
+    }));
+}
+
 /**
  * Line ranges (indexes into `block`, both inclusive) covered by matches of a
  * multiline pattern. Matches that share a line are merged into one range, so
@@ -115,11 +132,16 @@ export function runRuleChecks(files: FileDiff[], rules: Rule[], changed: FileDif
   }
 
   for (const file of files) {
-    if (file.binary || file.status === "deleted") continue;
+    if (file.binary) continue;
     const applicable = patternRules.filter((rule) => ruleApplies(rule, file.path));
     if (applicable.length === 0) continue;
 
     for (const rule of applicable) {
+      if (rule.removed) {
+        findings.push(...removedFindings(rule, file));
+        continue;
+      }
+      if (file.status === "deleted") continue;
       const pattern = rule.pattern!;
       const matches = rule.multiline
         ? addedBlocks(file).flatMap((block) =>

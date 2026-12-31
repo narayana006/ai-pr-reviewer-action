@@ -181,6 +181,7 @@ export function describeRules(rules: Rule[]): string[] {
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
       r.multiline ? "multiline" : "",
+      r.removed ? "removed lines" : "",
       r.unless ? "unless" : "",
       r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== undefined ? "suggests fix" : "",

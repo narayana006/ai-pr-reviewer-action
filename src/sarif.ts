@@ -25,7 +25,9 @@ export function sarifLevel(confidence: number): "error" | "warning" | "note" {
   return "note";
 }
 
-function messageText(finding: Finding): string {
+/** Finding text for formats that can only point at the new version of a file. */
+export function messageText(finding: Finding): string {
+  if (finding.side === "old") return `${finding.message}\n\nRemoved line: ${finding.line} (old file).`;
   if (finding.suggestion === undefined) return finding.message;
   return `${finding.message}\n\nSuggested fix:\n${finding.suggestion}`;
 }
@@ -59,7 +61,11 @@ export function toSarif(options: SarifOptions): object {
 
   const results = options.findings.map((finding) => {
     const id = ids.get(finding.rule.toLowerCase()) ?? ruleId(finding.rule);
-    const region: Record<string, number> = { startLine: finding.startLine ?? finding.line };
+    // SARIF describes the new version of the file, where a removed line has no
+    // number: point at the top of the file and name the old line in the text.
+    const region: Record<string, number> = {
+      startLine: finding.side === "old" ? 1 : (finding.startLine ?? finding.line),
+    };
     if (finding.startLine !== undefined && finding.startLine !== finding.line) {
       region.endLine = finding.line;
     }

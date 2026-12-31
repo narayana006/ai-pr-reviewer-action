@@ -185,6 +185,19 @@ function parseDiff(text) {
 function addedLines(file) {
   return file.hunks.flatMap((h) => h.lines.filter((l) => l.kind === "add"));
 }
+function removedLines(file) {
+  const readded = /* @__PURE__ */ new Map();
+  for (const line of addedLines(file)) {
+    const text = line.content.trim();
+    readded.set(text, (readded.get(text) ?? 0) + 1);
+  }
+  return file.hunks.flatMap((h) => h.lines.filter((l) => l.kind === "del")).filter((line) => {
+    const text = line.content.trim();
+    const copies = readded.get(text) ?? 0;
+    if (copies > 0) readded.set(text, copies - 1);
+    return copies === 0;
+  });
+}
 function addedBlocks(file) {
   const blocks = [];
   for (const hunk of file.hunks) {
@@ -285,7 +298,12 @@ function createRestClient(options) {
         );
         const batch = JSON.parse(text);
         for (const item of batch) {
-          comments.push({ path: item.path ?? "", line: item.line ?? null, body: item.body ?? "" });
+          comments.push({
+            path: item.path ?? "",
+            line: item.line ?? null,
+            ...item.side === "LEFT" ? { side: "LEFT" } : {},
+            body: item.body ?? ""
+          });
         }
         if (batch.length < perPage) break;
       }
@@ -297,7 +315,7 @@ function createRestClient(options) {
         event: "COMMENT",
         body: review.body,
         comments: review.comments.map(
-          (c) => c.startLine === void 0 ? { path: c.path, line: c.line, side: "RIGHT", body: c.body } : {
+          (c) => c.startLine === void 0 ? { path: c.path, line: c.line, side: c.side ?? "RIGHT", body: c.body } : {
             path: c.path,
             start_line: c.startLine,
             start_side: "RIGHT",
@@ -328,6 +346,7 @@ var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "requires-change",
   "ignore-case",
   "multiline",
+  "removed",
   "replace",
   "message",
   "confidence"
@@ -380,6 +399,15 @@ function finish(draft) {
   const multiline = get("multiline");
   if (multiline && !rule.pattern) {
     throw new RuleError("multiline needs a pattern in the same rule", multiline.line);
+  }
+  const removed = get("removed");
+  if (removed) {
+    if (!rule.pattern) throw new RuleError("removed needs a pattern in the same rule", removed.line);
+    if (isOn(removed.value)) {
+      const clash = rule.multiline ? "multiline" : get("replace") ? "replace" : void 0;
+      if (clash) throw new RuleError(`removed cannot be combined with ${clash}`, removed.line);
+      rule.removed = true;
+    }
   }
   const unless = get("unless");
   if (unless) {
@@ -837,6 +865,17 @@ function patternFinding(rule, path, lines) {
   }
   return finding;
 }
+function removedFindings(rule, file) {
+  return removedLines(file).filter((line) => rule.pattern.test(line.content) && !rule.unless?.test(line.content)).map((line) => ({
+    rule: rule.name,
+    path: file.path,
+    line: line.oldLine,
+    side: "old",
+    message: commentText(rule, `Removes a line that matches the rule "${rule.name}".`),
+    confidence: rule.confidence,
+    source: "rule"
+  }));
+}
 function matchedRanges(pattern, block) {
   const text = block.map((l) => l.content).join("\n");
   const ranges = [];
@@ -865,10 +904,15 @@ function runRuleChecks(files, rules, changed = files) {
     if (finding) findings.push(finding);
   }
   for (const file of files) {
-    if (file.binary || file.status === "deleted") continue;
+    if (file.binary) continue;
     const applicable = patternRules.filter((rule) => ruleApplies(rule, file.path));
     if (applicable.length === 0) continue;
     for (const rule of applicable) {
+      if (rule.removed) {
+        findings.push(...removedFindings(rule, file));
+        continue;
+      }
+      if (file.status === "deleted") continue;
       const pattern = rule.pattern;
       const matches = rule.multiline ? addedBlocks(file).flatMap(
         (block) => matchedRanges(pattern, block).map(([start, end]) => block.slice(start, end + 1))
@@ -902,6 +946,10 @@ function applyIgnores(findings, files) {
   const kept = [];
   const ignored = [];
   for (const finding of findings) {
+    if (finding.side === "old") {
+      kept.push(finding);
+      continue;
+    }
     const lines = [finding.line, finding.startLine ?? finding.line];
     const suppressed = lines.some((n) => {
       const entry = ignores.get(`${finding.path}:${n}`);
@@ -913,11 +961,11 @@ function applyIgnores(findings, files) {
 }
 
 // src/review.ts
-var key = (f) => `${f.path}:${f.line}:${f.rule.toLowerCase()}`;
+var key = (f) => `${f.path}:${f.side ?? "new"}:${f.line}:${f.rule.toLowerCase()}`;
 async function reviewDiff(options) {
   const all = runRuleChecks(options.files, options.rules, options.changedFiles);
   let modelError;
-  const modelRules = options.rules.filter((rule) => rule.requiresChange === void 0);
+  const modelRules = options.rules.filter((rule) => rule.requiresChange === void 0 && !rule.removed);
   if (options.reviewer && modelRules.length > 0) {
     try {
       const seen = new Set(all.map(key));
@@ -967,7 +1015,9 @@ async function postReview(client, pr, commitId, findings, maxComments) {
   const result = { posted: 0, duplicates: 0, overLimit: 0 };
   if (findings.length === 0) return result;
   const existing = await client.listReviewComments(pr);
-  const already = (f) => existing.some((c) => c.path === f.path && c.line === f.line && c.body.includes(commentMarker(f)));
+  const already = (f) => existing.some(
+    (c) => c.path === f.path && c.line === f.line && c.side === "LEFT" === (f.side === "old") && c.body.includes(commentMarker(f))
+  );
   const fresh = findings.filter((f) => !already(f));
   result.duplicates = findings.length - fresh.length;
   const chosen = [...fresh].sort((a, b) => b.confidence - a.confidence).slice(0, maxComments);
@@ -976,6 +1026,7 @@ async function postReview(client, pr, commitId, findings, maxComments) {
   const comments = chosen.map((f) => {
     const comment = { path: f.path, line: f.line, body: formatComment(f) };
     if (f.startLine !== void 0) comment.startLine = f.startLine;
+    if (f.side === "old") comment.side = "LEFT";
     return comment;
   });
   const noun = comments.length === 1 ? "finding" : "findings";
@@ -988,6 +1039,7 @@ async function postReview(client, pr, commitId, findings, maxComments) {
   return result;
 }
 function findingLocation(f) {
+  if (f.side === "old") return `${f.path}:${f.line} (removed)`;
   return f.startLine === void 0 ? `${f.path}:${f.line}` : `${f.path}:${f.startLine}-${f.line}`;
 }
 function formatReport(result, threshold) {
@@ -1022,6 +1074,9 @@ function sarifLevel(confidence) {
   return "note";
 }
 function messageText(finding) {
+  if (finding.side === "old") return `${finding.message}
+
+Removed line: ${finding.line} (old file).`;
   if (finding.suggestion === void 0) return finding.message;
   return `${finding.message}
 
@@ -1049,7 +1104,9 @@ function toSarif(options) {
   });
   const results = options.findings.map((finding) => {
     const id = ids.get(finding.rule.toLowerCase()) ?? ruleId(finding.rule);
-    const region = { startLine: finding.startLine ?? finding.line };
+    const region = {
+      startLine: finding.side === "old" ? 1 : finding.startLine ?? finding.line
+    };
     if (finding.startLine !== void 0 && finding.startLine !== finding.line) {
       region.endLine = finding.line;
     }
@@ -1105,16 +1162,12 @@ function toAnnotation(finding) {
   const start = finding.startLine ?? finding.line;
   const props = [
     `file=${escapeProperty(finding.path)}`,
-    `line=${start}`,
+    // A removed line has no number in the new file, so annotate the file itself.
+    ...finding.side === "old" ? [] : [`line=${start}`],
     ...finding.startLine !== void 0 ? [`endLine=${finding.line}`] : [],
     `title=${escapeProperty(`${finding.rule} (confidence ${finding.confidence.toFixed(2)})`)}`
   ];
-  let text = finding.message;
-  if (finding.suggestion !== void 0) text += `
-
-Suggested fix:
-${finding.suggestion}`;
-  return `::${annotationLevel(finding.confidence)} ${props.join(",")}::${escapeData(text)}`;
+  return `::${annotationLevel(finding.confidence)} ${props.join(",")}::${escapeData(messageText(finding))}`;
 }
 function toAnnotations(findings) {
   return findings.map(toAnnotation);
@@ -1241,6 +1294,7 @@ function describeRules(rules) {
     const extras = [
       r.exclude.length > 0 ? `exclude ${r.exclude.join(", ")}` : "",
       r.multiline ? "multiline" : "",
+      r.removed ? "removed lines" : "",
       r.unless ? "unless" : "",
       r.requiresChange ? `requires change in ${r.requiresChange.join(", ")}` : "",
       r.replace !== void 0 ? "suggests fix" : ""

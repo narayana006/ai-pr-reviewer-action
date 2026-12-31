@@ -40,6 +40,11 @@ export function applyIgnores(
   const kept: Finding[] = [];
   const ignored: Finding[] = [];
   for (const finding of findings) {
+    // Markers sit on added lines; a removed line's number is from the old file.
+    if (finding.side === "old") {
+      kept.push(finding);
+      continue;
+    }
     const lines = [finding.line, finding.startLine ?? finding.line];
     const suppressed = lines.some((n) => {
       const entry = ignores.get(`${finding.path}:${n}`);
