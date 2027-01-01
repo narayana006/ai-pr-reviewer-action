@@ -262,6 +262,26 @@ var GitHubApiError = class extends Error {
     this.name = "GitHubApiError";
   }
 };
+function commentPayload(c) {
+  return c.startLine === void 0 ? { path: c.path, line: c.line, side: c.side ?? "RIGHT", body: c.body } : {
+    path: c.path,
+    start_line: c.startLine,
+    start_side: "RIGHT",
+    line: c.line,
+    side: "RIGHT",
+    body: c.body
+  };
+}
+function errorDetail(text) {
+  try {
+    const parsed = JSON.parse(text);
+    const errors = (Array.isArray(parsed.errors) ? parsed.errors : []).map((e) => typeof e === "string" ? e : e?.message).filter((e) => typeof e === "string" && e !== "");
+    const message = String(parsed.message ?? "");
+    return errors.length > 0 ? `${message} (${errors.join("; ")})` : message;
+  } catch {
+    return "";
+  }
+}
 function createRestClient(options) {
   const apiUrl = (options.apiUrl ?? "https://api.github.com").replace(/\/+$/, "");
   const doFetch = options.fetch ?? ((input, init) => fetch(input, init));
@@ -280,12 +300,7 @@ function createRestClient(options) {
     });
     const text = await response.text();
     if (!response.ok) {
-      let detail = "";
-      try {
-        detail = String(JSON.parse(text).message ?? "");
-      } catch {
-      }
-      throw new GitHubApiError(response.status, action, detail);
+      throw new GitHubApiError(response.status, action, errorDetail(text));
     }
     return text;
   }
@@ -361,16 +376,13 @@ function createRestClient(options) {
         commit_id: review.commitId,
         event: "COMMENT",
         body: review.body,
-        comments: review.comments.map(
-          (c) => c.startLine === void 0 ? { path: c.path, line: c.line, side: c.side ?? "RIGHT", body: c.body } : {
-            path: c.path,
-            start_line: c.startLine,
-            start_side: "RIGHT",
-            line: c.line,
-            side: "RIGHT",
-            body: c.body
-          }
-        )
+        comments: review.comments.map(commentPayload)
+      });
+    },
+    async createReviewComment(pr, commitId, comment) {
+      await call("creating a review comment", "POST", `${base(pr)}/comments`, "application/vnd.github+json", {
+        commit_id: commitId,
+        ...commentPayload(comment)
       });
     }
   };
@@ -1075,8 +1087,25 @@ ${fence}`);
   parts.push(commentMarker(finding));
   return parts.join("\n\n");
 }
+async function postSeparately(client, pr, commitId, findings, comments, result) {
+  for (const [i, comment] of comments.entries()) {
+    try {
+      await client.createReviewComment(pr, commitId, comment);
+      result.posted++;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (err instanceof GitHubApiError && err.status === 422) {
+        result.rejected.push({ finding: findings[i], reason });
+        continue;
+      }
+      if (result.posted === 0) throw err;
+      result.rejected.push(...findings.slice(i).map((finding) => ({ finding, reason })));
+      return;
+    }
+  }
+}
 async function postReview(client, pr, commitId, findings, maxComments) {
-  const result = { posted: 0, duplicates: 0, overLimit: 0 };
+  const result = { posted: 0, duplicates: 0, overLimit: 0, rejected: [] };
   if (findings.length === 0) return result;
   const existing = await client.listReviewComments(pr);
   const already = (f) => existing.some(
@@ -1098,8 +1127,13 @@ async function postReview(client, pr, commitId, findings, maxComments) {
   if (result.overLimit > 0) {
     body += ` ${result.overLimit} more not shown (comment limit reached).`;
   }
-  await client.createReview(pr, { commitId, body, comments });
-  result.posted = comments.length;
+  try {
+    await client.createReview(pr, { commitId, body, comments });
+    result.posted = comments.length;
+  } catch (err) {
+    if (!(err instanceof GitHubApiError) || err.status !== 422) throw err;
+    await postSeparately(client, pr, commitId, chosen, comments, result);
+  }
   return result;
 }
 function findingLocation(f) {
@@ -1521,6 +1555,11 @@ async function run(deps) {
       log(
         `Posted ${outcome.posted} comment(s); ${outcome.duplicates} already posted earlier, ${outcome.overLimit} over the max-comments limit.`
       );
+      for (const { finding, reason } of outcome.rejected) {
+        log(
+          `::warning::${escapeData(`Comment on ${findingLocation(finding)} [${finding.rule}] was not posted: ${reason}`)}`
+        );
+      }
     } catch (err) {
       if (err instanceof GitHubApiError && (err.status === 403 || err.status === 404)) {
         log(

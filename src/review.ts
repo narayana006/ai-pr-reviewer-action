@@ -3,7 +3,7 @@
 import { runRuleChecks, type Finding } from "./checks";
 import type { FileDiff } from "./diff";
 import { applyIgnores } from "./ignore";
-import type { GitHubClient, PullRequestRef, ReviewComment } from "./github";
+import { GitHubApiError, type GitHubClient, type PullRequestRef, type ReviewComment } from "./github";
 import type { ModelReviewer } from "./model";
 import type { Rule } from "./rules";
 
@@ -97,6 +97,40 @@ export interface PostResult {
   duplicates: number;
   /** Left out because of the max-comments limit. */
   overLimit: number;
+  /** Comments GitHub refused, with its reason. */
+  rejected: { finding: Finding; reason: string }[];
+}
+
+/**
+ * GitHub accepts or refuses a review as a whole, so one comment on a line it
+ * cannot place loses all of them. This posts the comments one at a time and
+ * collects the refused ones. Any other failure after the first success (a rate
+ * limit, for example) ends the loop: the rest counts as refused, and a later
+ * run picks up where this one stopped.
+ */
+async function postSeparately(
+  client: GitHubClient,
+  pr: PullRequestRef,
+  commitId: string,
+  findings: Finding[],
+  comments: ReviewComment[],
+  result: PostResult,
+): Promise<void> {
+  for (const [i, comment] of comments.entries()) {
+    try {
+      await client.createReviewComment(pr, commitId, comment);
+      result.posted++;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      if (err instanceof GitHubApiError && err.status === 422) {
+        result.rejected.push({ finding: findings[i]!, reason });
+        continue;
+      }
+      if (result.posted === 0) throw err;
+      result.rejected.push(...findings.slice(i).map((finding) => ({ finding, reason })));
+      return;
+    }
+  }
 }
 
 export async function postReview(
@@ -106,7 +140,7 @@ export async function postReview(
   findings: Finding[],
   maxComments: number,
 ): Promise<PostResult> {
-  const result: PostResult = { posted: 0, duplicates: 0, overLimit: 0 };
+  const result: PostResult = { posted: 0, duplicates: 0, overLimit: 0, rejected: [] };
   if (findings.length === 0) return result;
 
   const existing = await client.listReviewComments(pr);
@@ -137,8 +171,13 @@ export async function postReview(
   if (result.overLimit > 0) {
     body += ` ${result.overLimit} more not shown (comment limit reached).`;
   }
-  await client.createReview(pr, { commitId, body, comments });
-  result.posted = comments.length;
+  try {
+    await client.createReview(pr, { commitId, body, comments });
+    result.posted = comments.length;
+  } catch (err) {
+    if (!(err instanceof GitHubApiError) || err.status !== 422) throw err;
+    await postSeparately(client, pr, commitId, chosen, comments, result);
+  }
   return result;
 }
 

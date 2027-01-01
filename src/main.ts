@@ -403,6 +403,11 @@ export async function run(deps: RunDeps): Promise<number> {
         `Posted ${outcome.posted} comment(s); ${outcome.duplicates} already posted earlier, ` +
           `${outcome.overLimit} over the max-comments limit.`,
       );
+      for (const { finding, reason } of outcome.rejected) {
+        log(
+          `::warning::${escapeData(`Comment on ${findingLocation(finding)} [${finding.rule}] was not posted: ${reason}`)}`,
+        );
+      }
     } catch (err) {
       if (err instanceof GitHubApiError && (err.status === 403 || err.status === 404)) {
         // Typical for pull requests from forks, where the token is read-only.

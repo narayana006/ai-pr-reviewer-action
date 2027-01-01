@@ -81,7 +81,7 @@ test("posts one review with an inline comment per finding", async () => {
   const { findings } = await reviewDiff({ files, rules, threshold: 0.8 });
   const outcome = await postReview(github, pr, "abc123", findings, 20);
 
-  assert.deepEqual(outcome, { posted: 4, duplicates: 0, overLimit: 0 });
+  assert.deepEqual(outcome, { posted: 4, duplicates: 0, overLimit: 0, rejected: [] });
   assert.equal(github.reviews.length, 1);
   const review = github.reviews[0]!;
   assert.equal(review.commitId, "abc123");
@@ -98,7 +98,7 @@ test("a second run does not repeat comments that are already there", async () =>
   const { findings } = await reviewDiff({ files, rules, threshold: 0.8 });
   await postReview(github, pr, "abc123", findings, 20);
   const again = await postReview(github, pr, "def456", findings, 20);
-  assert.deepEqual(again, { posted: 0, duplicates: 4, overLimit: 0 });
+  assert.deepEqual(again, { posted: 0, duplicates: 4, overLimit: 0, rejected: [] });
   assert.equal(github.reviews.length, 1);
 });
 
@@ -106,7 +106,7 @@ test("max-comments keeps the most confident findings", async () => {
   const github = new FakeGitHub(fixture("sample.diff"));
   const { findings } = await reviewDiff({ files, rules, threshold: 0.5 });
   const outcome = await postReview(github, pr, "abc123", findings, 2);
-  assert.deepEqual(outcome, { posted: 2, duplicates: 0, overLimit: 3 });
+  assert.deepEqual(outcome, { posted: 2, duplicates: 0, overLimit: 3, rejected: [] });
   const review = github.reviews[0]!;
   assert.ok(review.comments.every((c) => c.body.includes("Use the HTTPS API host")));
   assert.match(review.body, /3 more not shown/);
@@ -117,7 +117,7 @@ test("no findings means no API calls at all", async () => {
   github.listReviewComments = async () => {
     throw new Error("should not be called");
   };
-  assert.deepEqual(await postReview(github, pr, "abc123", [], 20), { posted: 0, duplicates: 0, overLimit: 0 });
+  assert.deepEqual(await postReview(github, pr, "abc123", [], 20), { posted: 0, duplicates: 0, overLimit: 0, rejected: [] });
   assert.equal(github.reviews.length, 0);
 });
 

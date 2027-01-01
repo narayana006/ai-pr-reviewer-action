@@ -44,12 +44,43 @@ export interface GitHubClient {
     pr: PullRequestRef,
     review: { commitId: string; body: string; comments: ReviewComment[] },
   ): Promise<void>;
+  /** Posts one comment on its own, outside a review. */
+  createReviewComment(pr: PullRequestRef, commitId: string, comment: ReviewComment): Promise<void>;
 }
 
 export class GitHubApiError extends Error {
   constructor(readonly status: number, action: string, detail: string) {
     super(`GitHub API ${action} failed with HTTP ${status}${detail ? `: ${detail}` : ""}`);
     this.name = "GitHubApiError";
+  }
+}
+
+/** The position and text of a comment, as both comment endpoints expect them. */
+function commentPayload(c: ReviewComment) {
+  return c.startLine === undefined
+    ? { path: c.path, line: c.line, side: c.side ?? "RIGHT", body: c.body }
+    : {
+        path: c.path,
+        start_line: c.startLine,
+        start_side: "RIGHT",
+        line: c.line,
+        side: "RIGHT",
+        body: c.body,
+      };
+}
+
+/** GitHub's `message`, plus the entries of `errors`, which name the actual problem on HTTP 422. */
+function errorDetail(text: string): string {
+  try {
+    const parsed = JSON.parse(text) as { message?: unknown; errors?: unknown };
+    const errors = (Array.isArray(parsed.errors) ? parsed.errors : [])
+      .map((e: unknown) => (typeof e === "string" ? e : (e as { message?: unknown } | null)?.message))
+      .filter((e): e is string => typeof e === "string" && e !== "");
+    const message = String(parsed.message ?? "");
+    return errors.length > 0 ? `${message} (${errors.join("; ")})` : message;
+  } catch {
+    // Non-JSON error body; the status code is enough.
+    return "";
   }
 }
 
@@ -84,13 +115,7 @@ export function createRestClient(options: RestClientOptions): GitHubClient {
     });
     const text = await response.text();
     if (!response.ok) {
-      let detail = "";
-      try {
-        detail = String((JSON.parse(text) as { message?: unknown }).message ?? "");
-      } catch {
-        // Non-JSON error body; the status code is enough.
-      }
-      throw new GitHubApiError(response.status, action, detail);
+      throw new GitHubApiError(response.status, action, errorDetail(text));
     }
     return text;
   }
@@ -178,18 +203,14 @@ export function createRestClient(options: RestClientOptions): GitHubClient {
         commit_id: review.commitId,
         event: "COMMENT",
         body: review.body,
-        comments: review.comments.map((c) =>
-          c.startLine === undefined
-            ? { path: c.path, line: c.line, side: c.side ?? "RIGHT", body: c.body }
-            : {
-                path: c.path,
-                start_line: c.startLine,
-                start_side: "RIGHT",
-                line: c.line,
-                side: "RIGHT",
-                body: c.body,
-              },
-        ),
+        comments: review.comments.map(commentPayload),
+      });
+    },
+
+    async createReviewComment(pr, commitId, comment) {
+      await call("creating a review comment", "POST", `${base(pr)}/comments`, "application/vnd.github+json", {
+        commit_id: commitId,
+        ...commentPayload(comment),
       });
     },
   };

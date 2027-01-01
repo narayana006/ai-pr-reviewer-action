@@ -14,6 +14,10 @@ export class FakeGitHub implements GitHubClient {
   existing: ExistingComment[] = [];
   failCreateWith: Error | null = null;
   failDiffWith: Error | null = null;
+  /** Comments posted outside a review. */
+  single: { commitId: string; comment: ReviewComment }[] = [];
+  /** Decides whether a comment posted on its own fails. */
+  failCommentWith: (comment: ReviewComment) => Error | null = () => null;
   /** Served by listPullRequestFiles. */
   listed: PullRequestFile[] = [];
   /** Files by "ref:path", served by getFileContent. */
@@ -43,6 +47,12 @@ export class FakeGitHub implements GitHubClient {
     if (this.failCreateWith) throw this.failCreateWith;
     this.reviews.push({ pr, ...review });
     for (const c of review.comments) this.existing.push({ ...c });
+  }
+  async createReviewComment(_pr: PullRequestRef, commitId: string, comment: ReviewComment): Promise<void> {
+    const failure = this.failCommentWith(comment);
+    if (failure) throw failure;
+    this.single.push({ commitId, comment });
+    this.existing.push({ ...comment });
   }
 }
 

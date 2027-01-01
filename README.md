@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, `new-file` rules for files that should not be added, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reviewing pull requests whose diff GitHub refuses to return in one piece, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, `new-file` rules for files that should not be added, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reviewing pull requests whose diff GitHub refuses to return in one piece, posting the remaining comments when GitHub refuses one of them, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -276,6 +276,20 @@ Outputs: `findings-count` and `comments-posted`. A table of findings is also wri
 
 Comments are posted only when the action runs inside GitHub Actions on a `pull_request` event with `dry-run` off and no `diff-file`. Each comment carries a hidden marker, so re-running on the same pull request does not repeat a comment that is already on that line.
 
+## When GitHub refuses a comment
+
+GitHub accepts or refuses a review as a whole, so a single comment on a line it cannot place (HTTP 422) would lose all the others. When that happens the action posts the comments one at a time instead, and names each refused one in a warning:
+
+```text
+Posted 3 comment(s); 0 already posted earlier, 0 over the max-comments limit.
+::warning::Comment on src/billing/invoice.ts:16 [Use the HTTPS API host] was not posted: GitHub API creating a review comment failed with HTTP 422: Validation Failed (line must be part of the diff)
+```
+
+- Refused comments do not fail the step. The findings are still in the log, the job summary, and the SARIF file and annotations if those are on.
+- Comments posted this way appear individually, without the review's summary line.
+- If posting stops part-way for another reason, such as a rate limit, the comments not posted are listed in the same way. Re-running posts only the ones that are missing.
+- This has been tested against fake GitHub responses only, not on a live pull request.
+
 ## Very large pull requests
 
 GitHub refuses to return the diff of a very large pull request (roughly more than 300 files) and answers with HTTP 406. The action then lists the changed files through `GET /repos/{owner}/{repo}/pulls/{number}/files`, 100 per request, and reviews the patch of each file. There is nothing to configure, and rules, comments and outputs work the same way. The log says when this happened:
@@ -414,6 +428,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] `requires-change` setting to report a change that is missing its companion file (docs, lockfile, changelog)
 - [x] `new-file` setting to report added files, or to limit a rule to them
 - [x] Reviewing pull requests whose diff is too large for GitHub to return, file by file through the files API
+- [x] Posting comments one at a time when GitHub refuses the review as a whole, with a warning for each refused comment
 - [x] Splitting large diffs across several model requests (by file, capped by `model-max-requests`)
 - [x] Splitting a single file that is larger than one model request, between hunks or, if needed, between lines
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
