@@ -388,6 +388,40 @@ function createRestClient(options) {
   };
 }
 
+// src/typos.ts
+var ALIASES = /* @__PURE__ */ new Map([["include", "paths"], ["includes", "paths"]]);
+function editDistance(a, b) {
+  const rows = Array.from({ length: a.length + 1 }, (_, i) => [i, ...new Array(b.length).fill(0)]);
+  for (let j = 0; j <= b.length; j++) rows[0][j] = j;
+  for (let i = 1; i <= a.length; i++) {
+    for (let j = 1; j <= b.length; j++) {
+      const cost = a[i - 1] === b[j - 1] ? 0 : 1;
+      let best = Math.min(rows[i - 1][j] + 1, rows[i][j - 1] + 1, rows[i - 1][j - 1] + cost);
+      if (i > 1 && j > 1 && a[i - 1] === b[j - 2] && a[i - 2] === b[j - 1]) {
+        best = Math.min(best, rows[i - 2][j - 2] + 1);
+      }
+      rows[i][j] = best;
+    }
+  }
+  return rows[a.length][b.length];
+}
+function suggestKey(key2, known) {
+  const normal = key2.trim().toLowerCase().replace(/[\s_]+/g, "-");
+  const alias = ALIASES.get(normal);
+  if (alias !== void 0) return alias;
+  let best;
+  let bestDistance = Infinity;
+  for (const candidate of known) {
+    const distance = editDistance(normal, candidate);
+    const allowed = candidate.length <= 6 ? 1 : 2;
+    if (distance <= allowed && distance < bestDistance) {
+      best = candidate;
+      bestDistance = distance;
+    }
+  }
+  return best;
+}
+
 // src/rules.ts
 var RuleError = class extends Error {
   constructor(message, line) {
@@ -397,6 +431,7 @@ var RuleError = class extends Error {
   }
 };
 var SETTING = /^\s*[-*]\s+([A-Za-z-]+)\s*:\s*(.*)$/;
+var SETTING_LIKE = /^\s*[-*]\s+([A-Za-z][A-Za-z_ -]*?)\s*:/;
 var KNOWN_KEYS = /* @__PURE__ */ new Set([
   "paths",
   "exclude",
@@ -421,9 +456,17 @@ function stripCode(value) {
   }
   return trimmed;
 }
+var SWITCHES = ["ignore-case", "multiline", "removed", "new-file"];
+var SWITCH_VALUE = /^(true|yes|on|false|no|off)$/i;
 var isOn = (value) => /^(true|yes|on)$/i.test(value?.trim() ?? "");
-function finish(draft) {
+function finish(draft, warn) {
   const get = (key2) => draft.settings.get(key2);
+  for (const key2 of SWITCHES) {
+    const setting = get(key2);
+    if (setting && !SWITCH_VALUE.test(setting.value.trim())) {
+      warn(`${key2} should be true or false, got "${setting.value.trim()}"; it is treated as false`, setting.line);
+    }
+  }
   const rule = {
     name: draft.name,
     description: draft.prose.join("\n").trim(),
@@ -506,7 +549,8 @@ function finish(draft) {
   if (message && message.value.trim() !== "") rule.message = message.value.trim();
   return rule;
 }
-function parseRules(markdown) {
+function parseRules(markdown, warn = () => {
+}) {
   const rules = [];
   let draft = null;
   let fence = null;
@@ -526,30 +570,35 @@ function parseRules(markdown) {
     }
     const heading = text.match(/^##\s+(.+?)\s*#*\s*$/);
     if (heading) {
-      if (draft) rules.push(finish(draft));
+      if (draft) rules.push(finish(draft, warn));
       draft = { name: heading[1], line: lineNo, settings: /* @__PURE__ */ new Map(), prose: [] };
       return;
     }
     if (/^#\s/.test(text)) {
-      if (draft) rules.push(finish(draft));
+      if (draft) rules.push(finish(draft, warn));
       draft = null;
       return;
     }
     if (!draft) return;
     const setting = text.match(SETTING);
     if (setting) {
-      const key2 = setting[1].toLowerCase();
-      if (KNOWN_KEYS.has(key2)) {
-        if (draft.settings.has(key2)) {
-          throw new RuleError(`"${key2}" is set twice in rule "${draft.name}"`, lineNo);
+      const key3 = setting[1].toLowerCase();
+      if (KNOWN_KEYS.has(key3)) {
+        if (draft.settings.has(key3)) {
+          throw new RuleError(`"${key3}" is set twice in rule "${draft.name}"`, lineNo);
         }
-        draft.settings.set(key2, { value: setting[2], line: lineNo });
+        draft.settings.set(key3, { value: setting[2], line: lineNo });
         return;
       }
     }
+    const key2 = text.match(SETTING_LIKE)?.[1];
+    const meant = key2 === void 0 ? void 0 : suggestKey(key2, KNOWN_KEYS);
+    if (meant !== void 0) {
+      warn(`"${key2}" in rule "${draft.name}" is not a setting and was read as description; did you mean "${meant}"?`, lineNo);
+    }
     draft.prose.push(text);
   });
-  if (draft) rules.push(finish(draft));
+  if (draft) rules.push(finish(draft, warn));
   const seen = /* @__PURE__ */ new Set();
   for (const rule of rules) {
     if (seen.has(rule.name)) {
@@ -1406,17 +1455,17 @@ function describeRules(rules) {
     return `line ${r.line}: ${r.name}  [${kind}; confidence ${r.confidence.toFixed(2)}; ${scope}${extras.length > 0 ? "; " + extras.join("; ") : ""}]`;
   });
 }
-function loadRules(path) {
+function loadRules(path, warnings) {
   let text;
   try {
     text = (0, import_node_fs.readFileSync)(path, "utf8");
   } catch {
     throw new Error(`rules file not found: ${path}`);
   }
-  return parseRuleText(text, path);
+  return parseRuleText(text, path, warnings);
 }
-function parseRuleText(text, path) {
-  const rules = parseRules(text);
+function parseRuleText(text, path, warnings) {
+  const rules = parseRules(text, (message, line) => warnings.push(`rules file line ${line}: ${message}`));
   if (rules.length === 0) {
     throw new Error(`${path} has no rules (each rule starts with a "## " heading)`);
   }
@@ -1468,15 +1517,17 @@ async function run(deps) {
     return argv.length === 0 ? 2 : 0;
   }
   const settings = cli ? settingsFromArgs(argv, env) : settingsFromInputs(env);
+  const ruleWarnings = [];
   if (settings.checkRules) {
     const path = (0, import_node_path.resolve)(env.GITHUB_WORKSPACE ?? process.cwd(), settings.rulesPath);
-    const rules2 = loadRules(path);
+    const rules2 = loadRules(path, ruleWarnings);
     const count = (kind) => rules2.filter((r) => ruleKind(r) === kind).length;
     const companions = count("requires-change");
     const newFiles = count("new-file");
     for (const line of describeRules(rules2)) log(line);
+    for (const warning of ruleWarnings) log(`warning: ${warning}`);
     log(
-      `${rules2.length} rule(s) OK: ${count("pattern")} with a pattern, ` + (companions > 0 ? `${companions} on changed files, ` : "") + (newFiles > 0 ? `${newFiles} on new files, ` : "") + `${count("model")} model only.`
+      `${rules2.length} rule(s) OK: ${count("pattern")} with a pattern, ` + (companions > 0 ? `${companions} on changed files, ` : "") + (newFiles > 0 ? `${newFiles} on new files, ` : "") + `${count("model")} model only.` + (ruleWarnings.length > 0 ? ` ${ruleWarnings.length} warning(s).` : "")
     );
     return 0;
   }
@@ -1519,19 +1570,22 @@ async function run(deps) {
       if (text === null) {
         throw new Error(`rules file ${path} does not exist on the base commit ${baseSha.slice(0, 12)}`);
       }
-      rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`);
+      rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`, ruleWarnings);
       log(`Read ${rules.length} rule(s) from ${path} on the base commit ${baseSha.slice(0, 12)}.`);
     }
     allFiles = await fetchPullRequestFiles(github, target.pr, settings.exclude, log);
   }
-  rules ??= loadRules((0, import_node_path.resolve)(workspace, settings.rulesPath));
+  rules ??= loadRules((0, import_node_path.resolve)(workspace, settings.rulesPath), ruleWarnings);
+  if (!settings.json) {
+    for (const warning of ruleWarnings) log(cli ? `warning: ${warning}` : `::warning::${escapeData(warning)}`);
+  }
   const files = excludeFiles(allFiles, settings.exclude);
   if (files.length < allFiles.length) {
     log(`Skipped ${allFiles.length - files.length} file(s) matching exclude.`);
   }
   const result = await reviewDiff({ files, changedFiles: allFiles, rules, threshold: settings.threshold, reviewer });
   if (settings.json) {
-    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length }, null, 2));
+    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length, ruleWarnings }, null, 2));
   } else {
     log(formatReport(result, settings.threshold));
   }

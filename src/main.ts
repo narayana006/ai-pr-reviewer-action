@@ -199,18 +199,19 @@ export function describeRules(rules: Rule[]): string[] {
   });
 }
 
-function loadRules(path: string): Rule[] {
+function loadRules(path: string, warnings: string[]): Rule[] {
   let text: string;
   try {
     text = readFileSync(path, "utf8");
   } catch {
     throw new Error(`rules file not found: ${path}`);
   }
-  return parseRuleText(text, path);
+  return parseRuleText(text, path, warnings);
 }
 
-function parseRuleText(text: string, path: string): Rule[] {
-  const rules = parseRules(text);
+/** Parses the rules; likely mistakes that do not stop the run are added to `warnings`. */
+function parseRuleText(text: string, path: string, warnings: string[]): Rule[] {
+  const rules = parseRules(text, (message, line) => warnings.push(`rules file line ${line}: ${message}`));
   if (rules.length === 0) {
     throw new Error(`${path} has no rules (each rule starts with a "## " heading)`);
   }
@@ -300,18 +301,21 @@ export async function run(deps: RunDeps): Promise<number> {
   }
 
   const settings = cli ? settingsFromArgs(argv, env) : settingsFromInputs(env);
+  const ruleWarnings: string[] = [];
   if (settings.checkRules) {
     const path = resolve(env.GITHUB_WORKSPACE ?? process.cwd(), settings.rulesPath);
-    const rules = loadRules(path);
+    const rules = loadRules(path, ruleWarnings);
     const count = (kind: string) => rules.filter((r) => ruleKind(r) === kind).length;
     const companions = count("requires-change");
     const newFiles = count("new-file");
     for (const line of describeRules(rules)) log(line);
+    for (const warning of ruleWarnings) log(`warning: ${warning}`);
     log(
       `${rules.length} rule(s) OK: ${count("pattern")} with a pattern, ` +
         (companions > 0 ? `${companions} on changed files, ` : "") +
         (newFiles > 0 ? `${newFiles} on new files, ` : "") +
-        `${count("model")} model only.`,
+        `${count("model")} model only.` +
+        (ruleWarnings.length > 0 ? ` ${ruleWarnings.length} warning(s).` : ""),
     );
     return 0;
   }
@@ -362,12 +366,16 @@ export async function run(deps: RunDeps): Promise<number> {
       if (text === null) {
         throw new Error(`rules file ${path} does not exist on the base commit ${baseSha.slice(0, 12)}`);
       }
-      rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`);
+      rules = parseRuleText(text, `${path} (base commit ${baseSha.slice(0, 12)})`, ruleWarnings);
       log(`Read ${rules.length} rule(s) from ${path} on the base commit ${baseSha.slice(0, 12)}.`);
     }
     allFiles = await fetchPullRequestFiles(github, target.pr, settings.exclude, log);
   }
-  rules ??= loadRules(resolve(workspace, settings.rulesPath));
+  rules ??= loadRules(resolve(workspace, settings.rulesPath), ruleWarnings);
+  // With --json they are part of the JSON, which must be the only output.
+  if (!settings.json) {
+    for (const warning of ruleWarnings) log(cli ? `warning: ${warning}` : `::warning::${escapeData(warning)}`);
+  }
 
   const files = excludeFiles(allFiles, settings.exclude);
   if (files.length < allFiles.length) {
@@ -376,7 +384,7 @@ export async function run(deps: RunDeps): Promise<number> {
   const result = await reviewDiff({ files, changedFiles: allFiles, rules, threshold: settings.threshold, reviewer });
 
   if (settings.json) {
-    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length }, null, 2));
+    log(JSON.stringify({ findings: result.findings, belowThreshold: result.belowThreshold.length, ignored: result.ignored.length, ruleWarnings }, null, 2));
   } else {
     log(formatReport(result, settings.threshold));
   }

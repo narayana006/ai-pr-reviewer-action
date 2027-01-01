@@ -23,6 +23,8 @@
  * A rule with none of these is only used by the optional model reviewer.
  */
 
+import { suggestKey } from "./typos";
+
 export interface Rule {
   name: string;
   /** Plain-English text of the rule, shown in comments and sent to the model. */
@@ -61,6 +63,8 @@ export class RuleError extends Error {
 }
 
 const SETTING = /^\s*[-*]\s+([A-Za-z-]+)\s*:\s*(.*)$/;
+/** Like SETTING, but also with spaces or underscores in the key, to recognise mistyped settings. */
+const SETTING_LIKE = /^\s*[-*]\s+([A-Za-z][A-Za-z_ -]*?)\s*:/;
 const KNOWN_KEYS = new Set([
   "paths",
   "exclude",
@@ -92,6 +96,13 @@ function stripCode(value: string): string {
   return trimmed;
 }
 
+/** Settings that are either on or off. */
+const SWITCHES = ["ignore-case", "multiline", "removed", "new-file"];
+const SWITCH_VALUE = /^(true|yes|on|false|no|off)$/i;
+
+/** Called for settings that are valid but probably not what the author meant. */
+export type RuleWarning = (message: string, line: number) => void;
+
 const isOn = (value: string | undefined) => /^(true|yes|on)$/i.test(value?.trim() ?? "");
 
 interface Draft {
@@ -101,8 +112,14 @@ interface Draft {
   prose: string[];
 }
 
-function finish(draft: Draft): Rule {
+function finish(draft: Draft, warn: RuleWarning): Rule {
   const get = (key: string) => draft.settings.get(key);
+  for (const key of SWITCHES) {
+    const setting = get(key);
+    if (setting && !SWITCH_VALUE.test(setting.value.trim())) {
+      warn(`${key} should be true or false, got "${setting.value.trim()}"; it is treated as false`, setting.line);
+    }
+  }
   const rule: Rule = {
     name: draft.name,
     description: draft.prose.join("\n").trim(),
@@ -197,7 +214,7 @@ function finish(draft: Draft): Rule {
   return rule;
 }
 
-export function parseRules(markdown: string): Rule[] {
+export function parseRules(markdown: string, warn: RuleWarning = () => {}): Rule[] {
   const rules: Rule[] = [];
   let draft: Draft | null = null;
   let fence: string | null = null;
@@ -219,13 +236,13 @@ export function parseRules(markdown: string): Rule[] {
 
     const heading = text.match(/^##\s+(.+?)\s*#*\s*$/);
     if (heading) {
-      if (draft) rules.push(finish(draft));
+      if (draft) rules.push(finish(draft, warn));
       draft = { name: heading[1]!, line: lineNo, settings: new Map(), prose: [] };
       return;
     }
     if (/^#\s/.test(text)) {
       // A level-one heading ends the current rule; text under it is preamble.
-      if (draft) rules.push(finish(draft));
+      if (draft) rules.push(finish(draft, warn));
       draft = null;
       return;
     }
@@ -242,9 +259,14 @@ export function parseRules(markdown: string): Rule[] {
         return;
       }
     }
+    const key = text.match(SETTING_LIKE)?.[1];
+    const meant = key === undefined ? undefined : suggestKey(key, KNOWN_KEYS);
+    if (meant !== undefined) {
+      warn(`"${key}" in rule "${draft.name}" is not a setting and was read as description; did you mean "${meant}"?`, lineNo);
+    }
     draft.prose.push(text);
   });
-  if (draft) rules.push(finish(draft));
+  if (draft) rules.push(finish(draft, warn));
 
   const seen = new Set<string>();
   for (const rule of rules) {

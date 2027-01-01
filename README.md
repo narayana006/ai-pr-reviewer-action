@@ -2,7 +2,7 @@
 
 A GitHub Action that reviews a pull request diff against rules your team writes in `.ai-review.md`, and leaves inline comments only for findings above a confidence threshold.
 
-**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, `new-file` rules for files that should not be added, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reviewing pull requests whose diff GitHub refuses to return in one piece, posting the remaining comments when GitHub refuses one of them, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
+**Status: first working version (0.1).** Deterministic rule checks (line by line, across lines with `multiline`, or on deleted lines with `removed`), `requires-change` rules for files that must change together, `new-file` rules for files that should not be added, path scoping, a global `exclude` list, the confidence threshold, inline comments with suggested fixes (including multi-line ranges), splitting large diffs (and single large files) across several model requests, reviewing pull requests whose diff GitHub refuses to return in one piece, posting the remaining comments when GitHub refuses one of them, reading the rules from the pull request's base commit and inline `ai-review-ignore` markers, a dry-run/command-line mode, a `--check-rules` validator, warnings for mistyped rule settings, SARIF output for code scanning and workflow-command annotations all work today and are covered by tests. The model reviewer is implemented as an optional HTTP client and is off unless you configure an endpoint; it has only been tested against a fake endpoint, never against a real model service. Posting comments has been tested against a fake GitHub client, not yet on a live pull request. There is no `v1` tag yet, so pin to `main` or a commit SHA.
 
 ## How it works
 
@@ -127,6 +127,32 @@ Globs support `*`, `**` and `?`. A glob without a slash (`*.md`) matches in any 
 A rule without `pattern`, `requires-change` or `new-file` is plain English only. It is skipped by the deterministic checks and used only by the model reviewer. Mistakes in the file (an invalid regular expression, a confidence outside 0 to 1, a duplicate rule name) fail the run with the line number.
 
 See [examples/.ai-review.md](examples/.ai-review.md) for a complete file.
+
+### Mistyped settings
+
+A bullet whose key is not a setting is part of the description, so `- Note: ...` is fine. That also means a slip such as `- path: src/**` would leave the rule applying to every file. Keys that are close to a real setting, and on/off settings with a value other than `true` or `false` (`yes`/`no` and `on`/`off` also work), therefore give a warning:
+
+```markdown
+## No debug output
+- path: src/**
+- pattern: console\.log
+- ignore-case: ture
+
+Use the logger.
+```
+
+`--check-rules` prints for this file:
+
+```text
+line 1: No debug output  [pattern; confidence 1.00; all files]
+warning: rules file line 2: "path" in rule "No debug output" is not a setting and was read as description; did you mean "paths"?
+warning: rules file line 4: ignore-case should be true or false, got "ture"; it is treated as false
+1 rule(s) OK: 1 with a pattern, 0 model only. 2 warning(s).
+```
+
+- Warnings never change the exit status or the findings; the rule runs as it was read.
+- Reviews print them too: as `::warning::` lines in the action, and under `ruleWarnings` with `--json`.
+- Only near misses are caught (a letter or two off, a wrong separator as in `new_file`, or `include` for `paths`). Any other unknown key is taken as prose without a warning.
 
 ## Patterns that span lines
 
@@ -433,6 +459,7 @@ A model finding may cover several lines. It adds `"start_line"` (the first line)
 - [x] Splitting a single file that is larger than one model request, between hunks or, if needed, between lines
 - [x] Reading the rules from the pull request's base commit (`rules-from-base`)
 - [x] `--check-rules` command to validate a rules file and list what it contains
+- [x] Warnings for rule settings that look mistyped (`path` for `paths`, `multiline: ture`)
 - [x] Inline `ai-review-ignore` markers to skip a finding on one line (all rules or named rules)
 - [x] Global `exclude` input to skip generated or vendored files for all rules and the model
 - [x] SARIF 2.1.0 output (`sarif-file` input, `--sarif` option) for upload to code scanning
